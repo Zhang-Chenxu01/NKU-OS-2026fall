@@ -85,19 +85,334 @@ Lab4 结束时，系统已经能创建内核线程、保存 Trap 现场并在内
 
 ## 四、实验内容与实现
 
-### 4.1 
+### 4.1 用户态系统调用与 U/S 双模式异常返回
 
-**负责人：** 
+**负责人：** 2411326-张晨旭。
 
 #### 4.1.1 模块功能描述
 
+Lab4 的内核线程在 S 态执行，能够直接调用内核接口，线程切换主要恢复内核执行现场。Lab5 的用户程序在 U 态运行，其页映射由 `PTE_U` 和读写执行位限制；用户程序不能通过普通函数调用取得内核权限，也不能自行执行 `sret`、改写页表根等特权操作。系统调用用固定寄存器协议把服务请求交给 S 态内核，再由内核检查参数并执行相应操作。[系统调用编号](../code/libs/unistd.h) · [用户封装](../code/user/libs/syscall.c)
+
+本模块复用 Lab3 的异常入口和 Lab4 的进程、调度接口，扩充用户栈与内核栈之间的切换，完成以下典型可返回调用链：
+
+```text
+用户库函数（如 getpid、waitpid、cprintf）
+ → 用户 sys_* 封装 → a0 装调用号、a1–a5 装参数 → ecall
+ → __alltraps → SAVE_ALL → trap → exception_handler → syscall
+ → 内核 sys_* → do_* 或 cputchar、print_pgdir
+ → syscall 写回 a0 → trap 返回前的退出/调度检查
+ → __trapret → RESTORE_ALL → sret → 用户程序下一条指令
+```
+
+`ecall` 产生同步异常；硬件记录异常 PC、原因和原特权状态，转向预先设置的 S 态入口，通用寄存器和栈切换由入口汇编处理。它与进程间的调度切换不同：一次系统调用可以始终属于同一个进程，只是在该进程的 U/S 执行环境之间转换。
+
+不同系统调用具有不同控制流。`fork` 通过两份 Trap 帧使父子都在 `ecall` 后继续，分别取得子 PID 和 0。成功 `exit` 进入僵尸与调度路径，不再返回原用户程序。用户 `exec` 失败时返回旧程序，成功时 `do_execve` 就地更新实际 Trap 帧的入口、用户栈和状态位，统一返回路径进入新 ELF，而不回到旧调用点。首次运行用户程序则由 `kernel_execve → forkrets` 主动进入同一恢复路径，此前并没有用户 `ecall`。装载器的内部实现见 4.2。
+
 #### 4.1.2 关键接口与设计
+
+**（1）Trap 帧与 CSR 的分工。** [trap.h](../code/kern/trap/trap.h) 的 `pushregs` 按 x0–x31 编号排列，`trapframe` 在其后保存四项 CSR 快照。RV64 每槽 8 字节，总共 36 槽、288 字节；C 结构与汇编偏移必须一致。
+
+| 对象 | 保存位置或约定 | 用途 |
+| --- | --- | --- |
+| 通用寄存器 x0–x31 | 帧中第 0–31 槽；x2 对应 `gpr.sp` | 保存原执行环境；恢复时 a0 是结果，sp 是原栈指针 |
+| `sstatus` | 第 32 槽，`tf->status` | 保存 SPP、SPIE 等状态；SPP=0 表示此前为 U 态，也用于决定返回 U 态 |
+| `sepc` | 第 33 槽，`tf->epc` | 异常指令地址；ecall 处理前移 4，exec 成功改为新入口 |
+| `stval` | 第 34 槽，`tf->badvaddr` / `tf->tval` 同槽别名 | 记录故障地址等诊断信息；汇编使用旧 CSR 名 `sbadaddr` 读取 |
+| `scause` | 第 35 槽，`tf->cause` | 最高位区分中断与同步异常，低位给出原因编号 |
+| `sscratch` | 不另占帧槽；进入 C 处理前清零 | S 态运行约定为 0，U 态运行期间保存下一次陷入使用的内核栈顶 |
+| `current->tf` | 当前 PCB 的活动帧引用 | `trap` 临时绑定本次帧，供 syscall 读取；处理结束恢复此前引用 |
+
+`sscratch` 的零/非零约定帮助入口汇编在尚未保存临时寄存器前选择有效栈；真正的原特权级判定使用保存的 `sstatus.SPP`。内核栈保存 Trap 帧和 C 调用现场，用户栈保存用户函数现场，两者分别使用各自地址空间中的栈区。
+
+**（2）本项目的系统调用 ABI。** 调用号在 `a0`，最多五个参数在 `a1`～`a5`，结果仍在 `a0`。`a7` 是普通被保存寄存器，本实验没有采用 Linux 的 a7 调用号约定。用户 `ulib.c` 提供 `fork/waitpid/exec` 等普通 C 接口，`user/libs/syscall.c` 的私有固定参数函数用绑定 a0–a5 的 uint64_t 寄存器变量执行 ecall。未用参数补零，指针按 uintptr_t 转换；六个 `+r` 约束描述寄存器读写，`volatile` 和 `memory` 约束保留系统调用及其可能的内存影响，结果最后转换为公开的 int 类型。
+
+内核注册表按 [unistd.h](../code/libs/unistd.h) 的编号指定处理函数；表长由 sizeof 计算，最高有效注册编号为 31。下表的参数位置均指用户寄存器，内核 sys_* 接收局部参数数组。
+
+| 系统调用 | 参数含义 | 内核处理入口 | 返回值语义 | 关键注意事项 |
+| --- | --- | --- | --- | --- |
+| `sys_exit`（1） | a1：退出码 | `do_exit((int)arg[0])` | 成功不返回 | 最后资源收割由 wait 路径完成，详见 4.4 |
+| `sys_fork`（2） | 不使用用户参数；取活动帧及其用户 sp | `do_fork(0, tf->gpr.sp, tf)` | 父得子 PID；子得 0；失败负错误码 | 标志为 0，普通 fork；子返回值由 copy_thread 设置 |
+| `sys_wait`（3） | a1：PID；a2：可空 int 指针 | `do_wait(pid, code_store)` | 成功 0；无匹配子进程 -E_BAD_PROC；非法地址 -E_INVAL | 非空指针先查 sizeof(int) 字节写权限；PID=0 等任意子进程 |
+| `sys_exec`（4） | a1：名称；a2：长度；a3：ELF 字节地址；a4：字节数 | `do_execve(name, len, binary, size)` | 失败返回负错误码；成功转新入口 | 两段输入须可读；这是内存镜像接口，不是文件名/argv 接口 |
+| `sys_yield`（10） | 无 | `do_yield()` | 0 | 内核置 need_resched，实际切换由 Trap 收尾完成；用户 yield 接口返回 void |
+| `sys_kill`（12） | a1：目标 PID | `do_kill((int)arg[0])` | 置位成功 0；不存在或目标为 idle/init 返回 -E_INVAL；已终止/僵尸返回 -E_KILLED | 实际退出复用目标的 Trap 返回或等待检查点 |
+| `sys_getpid`（18） | 无 | `current->pid` | 当前 PID | 不改变进程状态 |
+| `sys_putc`（30） | a1：字符值 | `cputchar((int)arg[0])` | 0 | 用户 cprintf 按字符发请求，整行输出不保证原子性 |
+| `sys_pgdir`（31） | 无 | `print_pgdir()` | 内核服务完成后 0 | 用户 print_pgdir 接口为 void；验收另检查实际输出与返回值 |
+
+**（3）用户指针检查的边界。** `syscall_user_access` 要求 `current->mm` 非空、长度非零，再使用 `user_mem_check` 校验用户范围、整数溢出及逐 VMA 读/写权限。`sys_wait` 允许 code_store=NULL，非空才查写权限；`sys_exec` 检查完整名称和镜像读范围，不能只检查首字节。[VMA 检查](../code/kern/mm/vmm.c)
+
+这些检查描述的是虚拟区域的合法性。`do_wait` 当前会直接写退出码，依赖入口检查及立即映射的用户页；`do_execve` 的实际读取还逐页检查 PTE，借内核映射复制输入后再提交新地址空间。不能将 VMA 检查推论为任意未驻留页、swap 或损坏页表都能恢复。sys_exec 的用户入口拒绝 mm=NULL 的内核地址；首次内核线程启动由可信 `kernel_execve` 直接调用 do_execve，保持两种参数来源分离。
 
 #### 4.1.3 具体实现
 
+**（1）A1：识别 ecall 并推进返回地址。** `trap_dispatch` 先按 scause 最高位区分中断与同步异常。对于同步异常，`exception_handler` 识别原因 8，即 `CAUSE_USER_ECALL`。[trap.c，exception_handler 分支节选](../code/kern/trap/trap.c)
+
+```c
+        case CAUSE_USER_ECALL:
+            tf->epc += 4;
+            syscall(); // ecall is always 4 bytes, including on RVC machines.
+            break;
+```
+
+保存的 sepc 指向 ecall 本身，处理程序必须将帧内 epc 加 4；否则 sret 会重复执行同一次请求。ecall 固定为 4 字节。该分支复用旧 Trap 分发，时钟等中断、断点和非法指令的原有处理路径仍保留。
+
+最新基础修复还为取指、读、写页故障（原因 12、13、15）增加了明确收口。[trap.c，页故障分支节选](../code/kern/trap/trap.c)
+
+```c
+        case CAUSE_FETCH_PAGE_FAULT:
+        case CAUSE_LOAD_PAGE_FAULT:
+        case CAUSE_STORE_PAGE_FAULT:
+            // Lab5 eagerly maps user pages; no recoverable page-fault path
+            // exists yet. Do not retry an instruction that cannot complete.
+            print_trapframe(tf);
+            if (!trap_in_kernel(tf) && current != NULL) {
+                do_exit(-E_FAULT);
+            }
+            panic("unhandled kernel page fault at 0x%lx, address 0x%lx.\n",
+                  tf->epc, tf->badvaddr);
+            break;
+```
+
+`trap_in_kernel(tf)` 检查保存的 SPP。来自 U 态且存在当前进程的故障以 -E_FAULT 退出，父进程可用 wait 收取该码；S 态故障打印现场后 panic。当前用户页立即分配，尚无可恢复缺页入口，因此不能对这些故障简单返回并重试原指令。这里保持故障 epc 供诊断，通过不再返回出错用户进程消除无限重试；将来引入按需页或 COW 时，需要先尝试对应恢复处理。
+
+**（2）A2：统一分发与服务适配。** [kern/syscall/syscall.c，syscall 完整函数](../code/kern/syscall/syscall.c)
+
+```c
+void syscall(void)
+{
+    assert(current != NULL && current->tf != NULL);
+    struct trapframe *tf = current->tf;
+    uint64_t num = tf->gpr.a0;
+    if (num >= NUM_SYSCALLS || syscalls[num] == NULL)
+    {
+        tf->gpr.a0 = -E_INVAL;
+        return;
+    }
+
+    uint64_t arg[] = {
+        tf->gpr.a1, tf->gpr.a2, tf->gpr.a3, tf->gpr.a4, tf->gpr.a5,
+    };
+    int ret = syscalls[num](arg);
+    /* A successful exit never returns here. exec may replace the active
+     * trapframe; write through current->tf after the service has returned. */
+    current->tf->gpr.a0 = (intptr_t)ret;
+}
+```
+
+编号以 uint64_t 读取。边界条件在索引前短路判断，编号 0、空洞编号 5、越界编号以及高位非零的 `0x100000012` 都不会误调用 getpid=18。返回错误为 -E_INVAL；处理函数取得 a1–a5 的副本，不直接依赖 C 函数传参寄存器。服务正常返回后重新使用活动 `current->tf`，以 intptr_t 将负 int 结果符号扩展回 RV64 的 a0。
+
+带用户写指针的典型包装器如下。[kern/syscall/syscall.c，sys_wait](../code/kern/syscall/syscall.c)
+
+```c
+static int sys_wait(uint64_t arg[])
+{
+    int *code_store = (int *)(uintptr_t)arg[1];
+    if (code_store != NULL &&
+        !syscall_user_access((uintptr_t)code_store, sizeof(*code_store), 1))
+    {
+        return -E_INVAL;
+    }
+    return do_wait((int)arg[0], code_store);
+}
+```
+
+PID 的筛选、阻塞和收割归 do_wait，包装器负责按真实接口转换参数并拒绝不可写指针。这使系统调用入口和 4.4 的生命周期逻辑分开。成功 exec 时，当前 do_execve 使用 `*current->tf = tf` 就地安装真实新现场；此处写回 a0=0 不改变新 epc、status 和用户 sp。仅将 current->tf 指向任意新对象不足以使汇编改用那一帧，因为恢复地址最终取决于内核 sp。
+
+**（3）页表查看的实际实现。** 当前 sys_pgdir 直接调用已有强定义，早期 weak/-E_UNIMP 兼容处理在修复中移除。内核从活动 satp 的低 44 位 PPN 还原根物理地址，而不固定打印 boot_pgdir。[pmm.c，print_pgdir](../code/kern/mm/pmm.c)
+
+```c
+void print_pgdir(void)
+{
+    // satp holds the running process's physical root, not always boot_pgdir.
+    uintptr_t root_pa = (read_csr(satp) & ((1UL << 44) - 1)) << PGSHIFT;
+    cprintf("Sv39 page table root=0x%016lx\n", root_pa);
+    print_pgdir_level(KADDR(root_pa), 2, 0);
+}
+```
+
+`print_pgdir_level` 从 L2、L1 递归至 L0，每项覆盖范围为 `PGSIZE << (9 * level)`，分别对应 1 GiB、2 MiB、4 KiB。V=0 跳过；R/W/X 任一置位即识别为叶子，打印虚拟区间、`PTE_ADDR(entry)` 和 u/s、r/w/x 权限，不再递归。非叶项才通过 KADDR 转为下级表地址。高地址按 Sv39 第 38 位符号扩展，保证内核映射的打印地址正确。读取 satp 的低位 PPN 对应已安装根页表；MODE=8 的安装由进程切换/装载器负责，打印代码不另行修改它。
+
+该遍历不调用创建 PTE 或分配页接口，不写页表和 Page.ref。11 月 25 日的针对性测试核对当前根等于 current->pgdir，并比较打印前后页表/引用哈希、空闲页数、mm 和 satp，均保持一致。4 KiB 与 1 GiB 叶子有真实输出证据，2 MiB 叶子的停止条件已由源码核对，最新验收未动态构造其打印用例。
+
+**（4）A3：SAVE_ALL 中的双栈进入。** [trapentry.S，SAVE_ALL 开头节选](../code/kern/trap/trapentry.S)
+
+```asm
+    # Lab5: sscratch is zero in S-mode, or the kernel-stack top in U-mode.
+    csrrw sp, sscratch, sp
+    bnez sp, 1f
+    csrr sp, sscratch
+1:
+
+    addi sp, sp, -36 * REGBYTES
+```
+
+U 态陷入时，交换后的 sp 是内核栈顶，sscratch 是原用户 sp；sp 非零，直接分配 288 字节的内核 Trap 帧。S 态陷入时，交换后的 sp 为 0，sscratch 是陷入前的内核 sp，因此读取 sscratch 恢复内核 sp，再在其下分配新帧。U 态陷入不在用户栈上写保存现场，S 态陷入也不会把零地址当作内核栈。
+
+x1、x3～x31 保存后，才借用 s0～s4 读取 CSR；它们原值已经进入帧，不会因临时用途丢失。[SAVE_ALL，CSR 与原始 sp 保存节选](../code/kern/trap/trapentry.S)
+
+```asm
+    csrrw s0, sscratch, x0
+    csrr s1, sstatus
+    csrr s2, sepc
+    csrr s3, sbadaddr
+    csrr s4, scause
+
+    STORE s0, 2*REGBYTES(sp)
+    STORE s1, 32*REGBYTES(sp)
+    STORE s2, 33*REGBYTES(sp)
+    STORE s3, 34*REGBYTES(sp)
+    STORE s4, 35*REGBYTES(sp)
+```
+
+`csrrw s0, sscratch, x0` 取出原始 sp 并把 sscratch 清零，随后将其写入第 2 槽。此时若在内核处理中再次陷入，入口会按 S 态约定沿用当前有效内核栈。idt_init 在启动时也把 sscratch 置为 0，并将 stvec 指向 __alltraps。
+
+**（5）RESTORE_ALL 按目标特权级恢复。** [trapentry.S，RESTORE_ALL 前半段节选](../code/kern/trap/trapentry.S)
+
+```asm
+    LOAD s0, 32*REGBYTES(sp)
+    LOAD s1, 33*REGBYTES(sp)
+    csrw sstatus, s0
+    csrw sepc, s1
+
+    # Return to U-mode with a kernel stack available for the next trap.
+    # S-mode keeps sscratch zero so nested traps use their current stack.
+    andi s0, s0, SSTATUS_SPP
+    csrw sscratch, zero
+    bnez s0, 1f
+    addi s0, sp, 36 * REGBYTES
+    csrw sscratch, s0
+1:
+```
+
+先把帧中的 status、epc 写回 sstatus、sepc，再检查保存状态的 SPP。返回 S 态时 sscratch 保持为 0；返回 U 态时，将帧基址加 288 得到展开后的内核栈顶并存入 sscratch，供下一次用户 Trap 使用。随后恢复通用寄存器，最后执行 `LOAD x2, 2*REGBYTES(sp)`：若提前恢复用户 sp，后续 LOAD 就会从用户栈误读寄存器。
+
+sret 根据 sstatus 中的返回特权状态恢复执行，并以 sepc 为下一条 PC。与 Lab3 纯内核恢复相比，Lab5 增加的关键工作是 U 态入口换栈、返回前重新设置 sscratch，以及在两种返回目标下保持同一帧布局。Trap 进入时硬件清除 SIE，装载器/内核线程也按约定准备状态，汇编恢复期间不能先行开放一个尚未恢复完整现场的执行环境。
+
+**（6）三个汇编入口复用同一恢复机制。** [trapentry.S，入口与返回代码节选](../code/kern/trap/trapentry.S)
+
+```asm
+__alltraps:
+    SAVE_ALL
+
+    #lab3 function1 2411326
+    mv a0, sp
+    jal trap
+    # sp should be the same as before "jal trap"
+
+    .globl __trapret
+__trapret:
+    RESTORE_ALL
+    # return from supervisor call
+    sret
+
+    .globl forkrets
+forkrets:
+    # Lab4: reuse the complete Lab3 trapframe restore path.
+    mv sp, a0
+    j __trapret
+```
+
+`__alltraps` 在 SAVE_ALL 后把帧地址放入 C 参数 a0，调用 trap；这里内核 a0 的用途是传递帧指针，用户调用号已经安全保存在帧内。trap 返回时控制流落到 __trapret。`forkrets` 接收预先准备的帧地址，直接把内核 sp 指向它再跳入 __trapret，因此新内核线程、fork 子进程和首次用户态装载都能共用 RESTORE_ALL/sret。
+
+首次进入 U 态的 load_icode 设置 ELF epc、USTACKTOP 和 SPP=0，由 kernel_execve 在关中断后调用 forkrets；普通系统调用则恢复陷入时的原帧及调整后的 PC。两条路径共用返回动作，帧的来源及目标 PC 不同。
+
 #### 4.1.4 Spec 与 Prompt
 
+本模块实际使用了两次提示词，原文保存在 [prompt.md](prompt.md) 开头的“功能模块一——用户态系统调用”和紧接着的“一次迭代”中。第一次完成系统调用模块实现，第二次审查遗留问题并进行满足条件的局部修复。
+
+**（1）第一次提示词：实现功能模块一。** 提示词从已合并的 Lab5 工程出发，要求完成用户 ecall 到内核服务、再返回用户态的处理链。主要修改范围是 `trap.c` 的 exception_handler 和 `syscall.c` 的 syscall、九个 sys_*，同时要求保留 Lab1–Lab4 的实现及其他成员接口。
+
+| 提示词部分 | 实际内容与设计目的 |
+| --- | --- |
+| `[PROMPT]` | 明确现有工程背景、目标函数和实际修改要求；不改其他成员的 do_*、虚拟内存实现或 trapentry.S，不用方案代替代码 |
+| `[RELY]` | 先读 unistd.h、用户与内核 syscall、trapframe、trapentry.S、proc/VMM 及输出接口，确认真实 ABI、签名和上下文关系 |
+| `[GUARANTEE]` | 实现 exception_handler、syscall，以及 exit/fork/wait/exec/yield/kill/getpid/putc/pgdir 的内核包装函数；允许必要的 static 辅助函数 |
+| `[SPECIFICATION]` | 按前置条件、后置条件和 Case 约束 ecall 入口、编号分发、用户指针、返回值及 exit/exec 特殊控制流，要求编译、边界检查和真实测试记录 |
+
+第一次提示词中的规格可以归纳为：
+
+| 规格项 | 要求 |
+| --- | --- |
+| 前置条件 | Trap 入口已保存有效现场，current 及其 trapframe 可用；用户按 a0 编号、a1–a5 参数的协议发起请求 |
+| 正常流程与后置条件 | USER_ECALL 使 epc 前移 4 字节；分发器选择已注册处理函数，将参数交给已有内核接口；正常返回结果写入用户可见 a0 |
+| 边界 Case | 编号越界或未注册返回错误；wait 非空指针检查写权限，exec 名称和镜像检查读权限；不重复实现进程管理逻辑 |
+| 控制流要求 | fork 的父子返回值与已有上下文复制接口衔接；成功 exit 不再继续旧程序，成功 exec 由装载后的上下文进入新程序 |
+| 验收要求 | 实际编译链接，检查编号边界、epc 更新、参数和返回值，尽可能运行用户态测试；依赖未完成时如实记录，不修改正式测试绕过 |
+
+该提示词把 trapentry.S 列为需要阅读的依赖，并明确本轮不修改它。当时使用的 U/S 双模式保存恢复已经在 Lab4→Lab5 的合并阶段扩展，第一次模块实现复用这条路径；不能据前文的任务编号推导出另一次“A3 专用提示词”。
+
+**（2）第二次提示词：“一次迭代”中的遗留问题审查与修复。** 第二次从第一次交付中暴露的一个 P1、两个 P2 出发，要求所有问题先审查，再判断是否真实存在、是否需要修复以及是否能够独立安全修改，最后才决定是否改代码。
+
+| 审查对象 | 提示词要求 | 该次迭代的实际决定 |
+| --- | --- | --- |
+| P1 用户态封装 ABI | 核对 int ret 与 sd 的存储宽度、固定五次 va_arg 与实际实参数量，以及寄存器约束 | 确认风险并局部修复 user/libs/syscall.c，公开接口及 a0/a1–a5 协议不变 |
+| P2-1 pgdir 依赖 | 查找真正的内核 print_pgdir，判断 weak 兼容处理是否仍必要，避免越过模块边界 | 当时内核仅有声明，保留 weak 判空和 -E_UNIMP，记录依赖，不在该次迭代新增页表遍历 |
+| P2-2 exec 上下文 | 核对参数顺序、指针检查、活动 Trap 帧及返回值，区分 A 的适配和 B 的装载实现 | 未发现当时可独立修复的 A 侧上下文缺陷，保留适配，等待装载与实际返回链路联合验证 |
+
+两次提示词都限定 Git 只读、保留已有功能、不重写原版测试；临时测试放在项目外，结果按实际观察记录。第二次进一步要求对未修改问题说明原因、依赖和后续验证条件，防止为了消除告警而扩大范围。
+
+这两次提示词及其结果构成模块一的直接实现迭代。之后的页故障收口、pgdir 服务补齐和公开 exec 接口属于基础代码联合审查与修复阶段，4.1.5 将其单独列出，不归入第二次提示词的修复结果。最终实现以本报告中的代码分析及随报告提交的源码为准。
+
 #### 4.1.5 实现及验证过程
+
+**（1）第一次提示词的实现与初步验证。** 依照 prompt.md 的“功能模块一”，先核对用户调用约定及现有接口，再实现 exception_handler 的 ecall 转发和内核 syscall 分发、各 sys_* 适配。用户返回地址在分发前增加 4，编号使用完整 uint64_t 检查，正常结果写回活动帧的 a0；wait/exec 的参数检查复用当前用户地址空间接口。上下文保存与恢复沿用已经接入的双模式 Trap 汇编。
+
+当时内核服务尚在分工开发，第一次交付采用独立验证与整体验证分别记录的方式：
+
+| 检查内容 | 当时观察结果 | 结论 |
+| --- | --- | --- |
+| 工程编译、内核分发与用户参数边界 | 编译链接成功；两组各 102 项宿主断言通过，包含非法/高位编号、epc 更新、权限检查、负返回值和服务参数适配 | 证明当时入口、分发和接口适配可独立工作 |
+| 真实用户态指令探针 | `MEMBER A UMODE SYSCALL PROBE PASS` | 手写用户指令按寄存器 ABI 发起 ecall 并在返回后检查结果，验证了实际 U/S 返回链路 |
+
+**（2）第二次提示词的审查与修复。** 按“一次迭代”提示词，先完成 P1、P2-1、P2-2 的审查和修改条件判断，再只修复能够局部处理的用户封装 ABI 问题。
+
+P1 的依据来自实际源码与编译结果：原封装用 `int ret` 接收返回值，生成的汇编却为 `sd a0,28(sp)` 后接 `lw a0,28(sp)`，即向 4 字节对象写入 8 字节；私有变参函数固定读取五个参数，但多个公开封装实际只提供零到两个参数；硬编码改写 a0–a5 也未通过完整的汇编操作数约束告知编译器。
+
+修复集中在用户库内部：私有函数改为固定五参数，未用参数补零，指针转换为 uintptr_t，使用 XLEN 宽寄存器变量和 `+r` 约束执行 ecall，最后由 C 转换为公开的 int 返回类型。内核编号、寄存器协议及其他成员接口保持不变。[当前用户 syscall 实现](../code/user/libs/syscall.c)
+
+修复后的 -O0、-O2、-O3 三组真实用户 C 封装测试各执行 64 轮，检查高位参数、负返回值、栈哨兵和跨调用存活值，均输出：
+
+```text
+FOLLOWUP USER ABI PASS: 64 rounds, all 8 wrappers, 5 raw arguments, canaries
+```
+
+这里的八个封装是当时已有的公开接口，后续才补入 sys_exec。旧版本在临时“未用参数补零”监视断言处失败，只能说明其未用寄存器值与新封装不同，不能单凭该断言声称原版内核必然崩溃。存储越界和变参读取风险分别由源码、实际生成指令确认。
+
+P2-1 当时仍缺内核 print_pgdir 定义，P2-2 尚需真实 ELF 装载与返回帧配合，因此该次迭代没有擅改页表管理或成员 B 的执行实现。内核侧两组各 102 项回归断言继续通过；原版评分仍在 do_yield 处阻塞，保持 0/130。此结果说明局部修复通过了针对性验证，未将依赖缺失伪装成成功。
+
+**（3）后续联合修复与最终基础功能验证。** 进入 Lab6 前的联合审查发现，早期原版满分仍有覆盖盲区：用户非法访存后重复执行同一指令，pgdir 实际返回 -20，用户库缺公开 exec。随后分别补齐三类页故障的 U 态退出/S 态 panic、基于活动 satp 的只读页表打印，以及 exec→sys_exec 四参数公开接口。它们的当前实现已在 4.1.2、4.1.3 中分析，属于后续集成完善，不是第二次提示词当时已经完成的内容。
+
+下表整理 2026-11-25 修复后实际执行的验收结果。本次报告修改仅校正叙述、复核源码和 Markdown，没有重新执行编译、用户程序、评分或 GDB。验收环境为 RV64/Sv39、SiFive GCC-Metal 10.2.0 与 QEMU 4.1.1，QEMU 使用 `/opt/qemu-4.1.1/bin/qemu-system-riscv64` 显式路径。
+
+| 测试目的 | 当次执行方式 | 关键输出与观察 | 结论及范围 |
+| --- | --- | --- | --- |
+| 全量构建、默认进入 U 态 | 全新临时副本 make -j4，按 Makefile 参数启动默认 exit | 构建退出 0；`waitpid 3 ok.`、`exit pass.` 和全部用户退出/回收行 | 默认路径包含首次 sret、常规 fork/exit/wait |
+| 原版评分 | score 副本执行 `timeout 240s make grade QEMU=/opt/qemu-4.1.1/bin/qemu-system-riscv64 GRADE_TMP=/tmp/lab5_pre6_73k4q07m/grade_work` | 13 项均 result/output OK，`Total Score: 130/130`，三个内核接口检查均 PASS | 原版自动评测通过；其判据不能代替针对性测试 |
+| 12 项重点回归 | 临时运行器逐项构建并运行 exit、hello、forktest、forktree、waitkill、yield、pgdir、faultread、faultreadkernel、testbss、badarg、spin | 每项 QEMU 退出 0，出现全部退出与回收标记，无 kernel/user panic | 正常调用、调度、终止、非法参数及异常回收通过 |
+| 三类页故障与隔离 | 临时 auditfaults 用户探针，经 fork 制造取指/读/写故障及非法内核地址访问 | 四个故障子进程退出码 -6；`four-fault-types-and-16-fork-cycles PASS` | 故障退出、wait 收割及连续 16 轮复制隔离通过，不是可恢复缺页测试 |
+| 页表服务及只读性 | 在临时副本调用实际 print_pgdir，比较打印前后内存管理状态 | 实际打印根及 4 KiB/1 GiB 叶；`pgdir-root-and-memory-unchanged PASS` | 活动根、PTE、Page.ref、空闲页、mm、satp 前后比较通过 |
+| 公开 exec ABI | 临时 auditexec 通过公开 exec/sys_exec 提交错误参数及合法 hello ELF | 五组非法输入返回预期错误；子 PID3、父 PID2 分别进入 hello，父成功 wait 子退出 0 | 公开四参数调用、错误返回、成功换入口及 PID 保持通过 |
+| 内核页故障区别处理 | 仅在临时内核启动路径注入非法写 | 一次 cause=0xf、SPP 置位的 Trap，随后 `unhandled kernel page fault`；monitor 超时 124 | 达到预期致命诊断，不能作为正常用户程序通过 |
+
+除原版评分外，当次普通运行使用 Makefile 同样的 QEMU 参数，临时运行器设置 8 秒时限：
+
+```sh
+/opt/qemu-4.1.1/bin/qemu-system-riscv64 -machine virt -nographic \
+  -bios default -device loader,file=bin/ucore.img,addr=0x80200000
+```
+
+非法编号 0 由原版内核测试覆盖；高位号 0x100000012 的运行证据来自联合修复前的隔离探针，当前分发器仍保持完整 64 位边界检查。更多空洞/极值和用户参数断言属于前两次提示词阶段的测试，不计为最终验收全部重测。完整 OOM 矩阵、用户 mm 的 CLONE_VM 共享退出生命周期、任意损坏页表及长期压力仍不在这些结果的保证范围内。
+
+页表实际输出节选（11 月 25 日）：
+
+```text
+Sv39 page table root=0x00000000804bf000
+  L0 va 0x0000000000800000-0x0000000000800fff -> pa 0x00000000804c0000 ur-x
+  L2 va 0xffffffffc0000000-0xffffffffffffffff -> pa 0x0000000080000000 srwx
+```
+
+该根地址取决于当次构建与分配结果。pgdir 的验证同时检查返回 0、真实页表输出及内存状态不变；用户页故障则要求只出现一次故障、父进程收到退出码并完成收割。两者都需要超出前置 pass 文本的观察，才能确认相应服务已经实际完成。
 
 ### 4.2 用户进程创建与 ELF 程序装载
 
@@ -198,7 +513,7 @@ timeout 5s make -s qemu
 
 ### 4.3 用户进程 fork 主流程
 
-**负责人：** 2411566-罗晟皓（fork 主流程）
+**负责人：** 2411566-罗晟皓（fork 主流程） 2411326-张晨旭（copy_mm）
 
 #### 4.3.1 模块功能描述
 
@@ -241,6 +556,77 @@ child_tf->gpr.a0 = 0;
 | 子内核栈分配失败 | `do_fork` 释放已分配的 PCB |
 | 创建私有 `mm`、根页表或复制映射失败 | `copy_mm` 回收自己取得的资源并传回原错误码。已有根页表时，`exit_mmap` 先解除已登记 VMA 的映射并释放中间页表，`put_pgdir` 释放根页，`mm_destroy` 释放 VMA 和描述符。外层 `do_fork` 回收子内核栈和 PCB |
 | 最终登记前达到进程上限 | 撤销子进程取得的 `mm` 引用，计数归零时销毁地址空间，再回收子内核栈和 PCB |
+
+**（4）`copy_range` 的物理页复制。** 本段补充分页层的实现，沿用前述 fork 主流程及 4.4 的 VMA/生命周期分析。
+
+```text
+ do_fork → copy_mm（新建私有 mm，并锁定父 mm）
+          → dup_mmap（先 mm_map 登记每个目标 VMA）
+             → copy_range（复制此区间的有效 4 KiB 用户页）
+                → page_insert（建立子映射并维护引用）
+```
+
+`copy_range(to, from, start, end, share)` 接收根页表的内核地址和页对齐的 `[start,end)`。它先拒绝空根、同源目标、不对齐、反向或用户区外范围；合法空区间直接返回 0。普通 fork 的 dup_mmap 当前传 `share=0`，CLONE_VM 则在 copy_mm 共享整个 mm，不进入逐页复制。非空 share=true 返回 -E_UNIMP；本实验没有 COW 标记、写故障复制或共享只读页协议。[pmm.c，copy_range 与局部查找函数](../code/kern/mm/pmm.c)
+
+**按页表层级跳过空洞。** get_pte 的 NULL 同时可表示缺表和上层大页，不能一概当作空映射。`copy_range_lookup` 先只读检查根项：V=0 时给出下一个 1 GiB 边界；再检查中间项：V=0 时给出下一个 2 MiB 边界。任一级 R/W/X 非零都视为上层叶子并返回 -E_INVAL，避免把数据页当作表指针。只有两级都为目录，才复用 get_pte(...,0) 查叶项，此时 next 为当前地址加 PGSIZE。
+
+主循环的查找和跳跃如下，节选自当前 copy_range：
+
+```c
+        pte_t *src, *dst;
+        uintptr_t next;
+        int ret = copy_range_lookup(from, start, &src, &next);
+        if (ret != 0)
+            return ret;
+        if (src == NULL || !(*src & PTE_V))
+        {
+            start = next;
+            continue;
+        }
+```
+
+这样，缺少整棵子树时按对应边界跳过，已存在叶表中一个无效 PTE 只跳过一页。栈保护页等空洞在子进程中仍为空，不会为其创建数据页，也不会遗漏同叶表后面的有效映射。
+
+**权限与目标冲突。** 对有效源叶只继承 U/R/W/X，要求 PTE_U 且具有合法叶权限，拒绝 W=1、R=0 的编码。现有 page_insert 会对可写页补 R，预先拒绝非法源项可避免复制过程扩大原来的访问权限；合法 X-only 页则保留为只执行。目标按同样的只读查找识别大页；需要复制地址的目标叶项只要非零，返回 -E_EXISTS，保持既有映射或保留的软件状态。
+
+复制与映射的关键代码来自 [pmm.c，copy_range](../code/kern/mm/pmm.c)：
+
+```c
+        struct Page *page = alloc_page();
+        if (page == NULL)
+            return -E_NO_MEM;
+        memcpy(page2kva(page), page2kva(pte2page(*src)), PGSIZE);
+        ret = page_insert(to, page, start, perm);
+        if (ret != 0)
+        {
+            free_page(page); // No mapping/ref was acquired on insert failure.
+            return ret;
+        }
+```
+
+`pte2page(*src)` 找到父物理页，两个 page2kva 地址均为内核可访问的直接映射；memcpy 复制完整 4096 字节。page_insert 为新物理页建立相同用户虚拟地址的映射，成功后新数据页 ref=1。源页内容、PTE 和引用计数保持不变，因此父子仍使用相同虚拟地址访问相同初值，但指向不同物理页。目标有效位由 pte_create 设置，G/A/D 及软件状态位不沿用；当前机制对新映射的访问/脏状态处理与原 page_insert 一致。
+
+**失败清理与所有权。** 分配失败返回 -E_NO_MEM；映射失败原样返回错误并释放未移交的数据页。成功前缀和已经挂接的中间页表归目标 mm 管理，不能在后续页失败时由 copy_range 任意释放整个目标。
+
+| 资源/失败位置 | 本函数的责任 | 调用者的责任 |
+| --- | --- | --- |
+| 源物理页 | 借用以读内容，不更改源映射、数据或引用 | copy_mm 持父 mm 锁并保持源地址空间有效 |
+| 新数据页尚未映射 | ref=0；page_insert 失败时立即 free_page | 尚未取得该数据页的映射引用 |
+| 数据页映射成功 | page_insert 取得一个引用，ref=1；本函数不再 free 或再次加引用 | 正常退出或整体回滚时经 page_remove 降引用并释放 |
+| 页表创建中途失败 | 释放当前未映射数据页；保留已挂接目标的空表和成功前缀 | exit_mmap 解映射，再由 exit_range 清空表；put_pgdir 最后释放根页 |
+| dup_mmap 返回错误 | 只逐层传递原错误码，不在此重置 VMA/进程状态 | copy_mm 调 destroy_unreferenced_mm；do_fork 回收自己的栈和 PCB |
+
+当前 dup_mmap 已按“先 mm_map、后 copy_range”的顺序登记目标 VMA，copy_mm 也已有失败销毁路径。因而中途失败的范围仍能由 exit_mmap 根据 VMA 覆盖，而不会遗漏先前成功页或空中间表。
+
+| 边界情形 | copy_range 的结果 |
+| --- | --- |
+| 合法空区间 | 0，无分配；包括 start=end=USERTOP，其他参数仍须合法 |
+| 非空 share=true | -E_UNIMP；不伪装共享或提前实现 COW |
+| 源未映射、叶项 V=0 | 跳过；不复制无效项中的 swap/软件状态 |
+| 非用户叶、有效非叶编码、W 无 R | -E_INVAL |
+| 源或待复制目标为 1 GiB/2 MiB 大页 | -E_INVAL；保留原映射，不拆大页 |
+| 待复制地址的目标 PTE 非零 | -E_EXISTS；不覆盖已有内容 |
+| 分配或建立映射失败 | 当前页局部释放；成功前缀交上层整体回滚 |
 
 #### 4.3.4 Spec 与 Prompt
 
@@ -455,6 +841,13 @@ init check memory pass.
 | `kill` 一个已退出的子进程 | `-E_KILLED` | 通过 `PF_EXITING`/`PROC_ZOMBIE` 分支返回，不触发二次 `wakeup_proc` |
 
 ## 五、测试与验证
+
+**成员 A 基础功能验证口径（2026-11-30 补充）。** 本章既有输出保留；A1～A4 的实现与测试增补见 4.1、4.3。2026-11-25 的最终基础代码验收结果已整理于 4.1.5：I01～I05 已修复，原版 130/130 与 12 项联合回归均有记录。11 月 22 日模块交付中的 0/130、pgdir/exec 缺失及 dup_mmap 占位属于早期阶段。
+
+原版评分通过与补充测试分别判断：faultread/faultreadkernel/testbss 在修复后各只出现一次页故障并完成回收；pgdir 另外验证真实页表输出及内存不变性。badsegment 保留移植占位，divzero 的 RISC-V 整数除零返回值不单独证明异常退出机制。下文既有“内存全部回收”及页数差异表述，应按 4.3.5 的所有权和覆盖范围解释，不能仅凭 memory pass 推出所有失败路径零泄漏。
+
+本次只整理已有结果并静态核对源码，未新跑评分或用户程序。第（4）GDB 命令保留作计划，A5 的双重 GDB、QEMU 源码与 TCG 分析仍未完成，不能把既有“完整记录见 4.1.5”的引用理解为已有实际调试记录。
+
 
 **（1）构建与评分命令。**
 
