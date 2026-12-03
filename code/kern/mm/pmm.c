@@ -581,7 +581,8 @@ static int copy_range_lookup(pde_t *pgdir, uintptr_t addr,
     return (*ptep != NULL) ? 0 : -E_INVAL;
 }
 
-int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)
+static int copy_range_private(pde_t *to, pde_t *from, uintptr_t start,
+                              uintptr_t end, bool share)
 {
     if (to == NULL || from == NULL || to == from ||
         start % PGSIZE != 0 || end % PGSIZE != 0 ||
@@ -589,10 +590,6 @@ int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool shar
         return -E_INVAL;
     if (start == end)
         return 0;
-    /* CLONE_VM shares the whole mm in copy_mm, not individual pages here. */
-    if (share)
-        return -E_UNIMP;
-
     while (start < end)
     {
         pte_t *src, *dst;
@@ -602,15 +599,26 @@ int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool shar
             return ret;
         if (src == NULL || !(*src & PTE_V))
         {
+            if (src != NULL && (*src & PTE_COW))
+                return -E_INVAL;
             start = next;
             continue;
         }
 
-        uint32_t perm = *src & (PTE_U | PTE_R | PTE_W | PTE_X);
+        uint32_t perm = *src & (PTE_U | PTE_R | PTE_W | PTE_X |
+                                PTE_A | PTE_D | PTE_COW);
         /* Reject non-user/non-leaf entries and the illegal Sv39 W-without-R
          * encoding; page_insert would otherwise silently add read access. */
         if (!(perm & PTE_U) || !(perm & (PTE_R | PTE_X)) ||
-            ((perm & PTE_W) && !(perm & PTE_R)))
+            ((perm & PTE_W) && !(perm & PTE_R)) ||
+            ((perm & PTE_COW) && (!(perm & PTE_R) || (perm & PTE_W))))
+            return -E_INVAL;
+
+        uintptr_t pa = PTE_ADDR(*src);
+        if (PPN(pa) < nbase || PPN(pa) >= npage)
+            return -E_INVAL;
+        struct Page *source = pte2page(*src);
+        if (PageReserved(source) || PageProperty(source) || page_ref(source) <= 0)
             return -E_INVAL;
 
         ret = copy_range_lookup(to, start, &dst, &next);
@@ -619,10 +627,31 @@ int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool shar
         if (dst != NULL && *dst != 0)
             return -E_EXISTS; // Never replace a mapping or reserved PTE state.
 
+        if (share)
+        {
+            if (perm & PTE_W)
+                perm = (perm & ~PTE_W) | PTE_COW;
+            ret = page_insert(to, source, start, perm);
+            if (ret != 0)
+                return ret;
+            // The unpublished child owns its ref before the parent is changed.
+            // This non-scheduling single-hart section also retires writable TLBs.
+            if (*src & PTE_W)
+            {
+                *src = (*src & ~PTE_W) | PTE_COW;
+                tlb_invalidate(from, start);
+            }
+            start += PGSIZE;
+            continue;
+        }
+
+        // An eager copy of an existing COW page regains its private write right.
+        if (perm & PTE_COW)
+            perm = (perm & ~PTE_COW) | PTE_W;
         struct Page *page = alloc_page();
         if (page == NULL)
             return -E_NO_MEM;
-        memcpy(page2kva(page), page2kva(pte2page(*src)), PGSIZE);
+        memcpy(page2kva(page), page2kva(source), PGSIZE);
         ret = page_insert(to, page, start, perm);
         if (ret != 0)
         {
@@ -635,6 +664,15 @@ int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool shar
         start += PGSIZE;
     }
     return 0;
+}
+
+int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)
+{
+    bool intr_flag;
+    local_intr_save(intr_flag);
+    int ret = copy_range_private(to, from, start, end, share);
+    local_intr_restore(intr_flag);
+    return ret;
 }
 
 struct Page *pgdir_alloc_page(pde_t *pgdir, uintptr_t la, uint32_t perm)

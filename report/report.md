@@ -840,6 +840,247 @@ init check memory pass.
 | `do_kill(-1)` | `-E_INVAL` | 同上 |
 | `kill` 一个已退出的子进程 | `-E_KILLED` | 通过 `PF_EXITING`/`PROC_ZOMBIE` 分支返回，不触发二次 `wakeup_proc` |
 
+### 4.5 Challenge：Copy on Write
+
+#### 4.5.1 模块功能描述
+
+本模块将普通 fork 的用户物理页复制延迟到首次写入。父子进程分别持有独立的 `mm_struct`、VMA 和用户页表，fork 时将可写私有页映射为只读并共享物理页；任一进程写入时触发 Store/AMO Page Fault，内核复制页面并恢复写权限，另一进程继续使用原页面。原始只读页可以共享，但不获得写入授权。前述基础模块中的立即复制流程在本节扩展为 COW，进程创建、PID、调度及系统调用 ABI 沿用原实现。
+
+```text
+普通 fork：do_fork → copy_mm → dup_mmap → copy_range(share=true)
+                                         ├─ 可写页：父子清 W、设 COW，共享物理页
+                                         ├─ 只读页：保持权限，共享物理页
+                                         └─ 映射空洞：保持未映射
+首次写入：用户 store/AMO → page fault → exception_handler → cow_resolve_write
+                                                   → 复制并替换当前映射
+                                                   → 原 PC 重试写指令
+```
+
+`CLONE_VM` 继续共享整个 `mm`，同一地址空间的使用者能够观察彼此写入；普通 fork 的 COW 则保证不同地址空间之间的私有写入隔离。本实现同时处理内核向用户空间写回数据的路径，确保 `waitpid` 的退出码写入遵守相同的隔离规则。[物理页克隆](../code/kern/mm/pmm.c) · [COW 恢复与用户内存写回](../code/kern/mm/vmm.c)
+
+#### 4.5.2 关键接口与设计
+
+| 数据结构或接口 | 定义位置 | 本模块中的作用 |
+| --- | --- | --- |
+| `PTE_COW`、`PTE_W`、`PTE_ADDR` | [riscv.h](../code/libs/riscv.h)、[mmu.h](../code/kern/mm/mmu.h) | 使用未占用的 RSW bit8 定义 `PTE_COW=0x100`，表示页面原有的私有写授权。`PTE_ADDR` 屏蔽低十位，软件标记不影响物理地址提取 |
+| `vma_struct.vm_flags`、`user_mem_check()` | [vmm.h](../code/kern/mm/vmm.h)、[vmm.c](../code/kern/mm/vmm.c) | `VM_WRITE` 保存逻辑写权限，范围检查同时拒绝栈保护页。COW 清除硬件 W 位后，VMA 的合法写语义仍然保留 |
+| `copy_range()`、`dup_mmap()`、`copy_mm()` | [pmm.c](../code/kern/mm/pmm.c)、[vmm.c](../code/kern/mm/vmm.c)、[proc.c](../code/kern/process/proc.c) | 普通 fork 建立独立管理结构，再共享已映射的用户数据页；`CLONE_VM` 直接复用原 `mm` |
+| `cow_resolve_write()`、`exception_handler()` | [vmm.c](../code/kern/mm/vmm.c)、[trap.c](../code/kern/trap/trap.c) | 根据故障地址验证 COW 授权，分配并安装私有副本；成功后从原故障指令继续执行 |
+| `struct Page.ref`、`page_insert()`、`page_remove()` | [memlayout.h](../code/kern/mm/memlayout.h)、[pmm.c](../code/kern/mm/pmm.c) | 管理数据页的叶映射引用；新增映射增加引用，替换或解除映射减少引用，归零释放 |
+| `copy_to_user()`、`do_wait()` | [vmm.c](../code/kern/mm/vmm.c)、[proc.c](../code/kern/process/proc.c) | 内核写回用户数据前完成权限检查和 COW 分离；退出码写回成功后才收割僵尸进程 |
+| `tlb_invalidate()`、`fence.i` | [pmm.c](../code/kern/mm/pmm.c)、[vmm.c](../code/kern/mm/vmm.c) | PTE 改变后通过 `sfence.vma` 同步地址翻译；涉及可执行页时同步指令可见性 |
+
+合法 COW 映射要求 `PTE_V/PTE_U/PTE_R` 均为 1、`PTE_W=0`、`PTE_COW=1`，且所属 VMA 具有 `VM_WRITE`。原始只读页的 `PTE_W` 和 `PTE_COW` 均为 0，不能通过写故障获得写权限。COW 状态保存在每个 PTE 中，Page、VMA、mm、PCB 和 Trap 帧的已有布局保持不变。
+
+`mm_count` 记录共享同一个地址空间的使用者数量；用户数据页的 `Page.ref` 记录受管理的叶映射引用。多个 `CLONE_VM` 进程共用一个 PTE，因此只增加 `mm_count`；两个虚拟地址分别映射同一物理页时，则持有两份叶引用。两种计数不能互相替代。
+
+#### 4.5.3 具体实现
+
+**（1）`copy_range`：建立共享映射与父页写保护。** 原接口的 `share=true` 分支尚未实现，因此将该分支用于独立页表之间的私有 COW 克隆，保留 `share=false` 的立即复制能力。`dup_mmap()` 仍先通过 `mm_map()` 登记子 VMA，再检查源 PTE 的写授权是否与 VMA 一致，最后以 `share=true` 处理有效用户页。
+
+```c
+if (perm & PTE_W)
+    perm = (perm & ~PTE_W) | PTE_COW;
+ret = page_insert(to, source, start, perm);
+if (ret != 0)
+    return ret;
+if (*src & PTE_W) {
+    *src = (*src & ~PTE_W) | PTE_COW;
+    tlb_invalidate(from, start);
+}
+```
+
+先建立子映射，成功取得引用后再降低父 PTE 权限。整个克隆操作位于单核关中断且不调度的执行段，子进程尚未发布，父进程也尚未返回用户态；父页降权后立即刷新 TLB，保证原先缓存的可写翻译失效。
+
+已有 COW 页再次 fork 时保留 COW 标记并增加子映射引用。原始只读页保持 R/X/U 权限，不设置 COW；只执行页也不额外增加读权限。不存在的源映射直接跳过，栈保护页保持为空。`share=false` 复制已有 COW 源时，新页已经独立，可恢复其写权限并清除 COW 标记。
+
+**（2）页故障：验证授权、复制页面并重试。** `exception_handler()` 在原不可恢复故障分支之前，只对来自 U 态的 Store/AMO Page Fault 尝试恢复。`tf->badvaddr` 提供故障地址；`user_write_pte()` 检查 VMA 写权限、栈保护边界、PTE 状态、物理页范围和页描述符的有效引用。原始只读、未映射或不一致的 `W+COW` 状态均被拒绝。
+
+```c
+pte_t old = *pte;
+struct Page *page = alloc_page();
+if (page == NULL)
+    return -E_NO_MEM;
+memcpy(page2kva(page), page2kva(pte2page(old)), PGSIZE);
+uint32_t perm = (old & (PTE_U | PTE_R | PTE_X)) |
+                PTE_W | PTE_A | PTE_D;
+int ret = page_insert(mm->pgdir, page, ROUNDDOWN(addr, PGSIZE), perm);
+if (ret != 0)
+    free_page(page);
+else if (perm & PTE_X)
+    asm volatile("fence.i" ::: "memory");
+```
+
+新页复制完成后才替换旧映射，恢复 W、设置 A/D 并清除 COW。恢复成功时保持 `tf->epc` 不变，异常返回后重新执行原 store 或 AMO。该路径不使用系统调用的 `epc += 4`，也无需修改 Trap 保存恢复汇编。恢复失败的用户故障继续 `do_exit(-E_FAULT)`，S 态故障保留原有 panic 行为。
+
+本实现对单引用 COW 页也执行完整复制。`Page.ref` 还用于页表等不同对象，仅凭数值为 1 推断独占会增加证明负担；统一复制使共享页与单引用页使用相同的提交和失败规则，代价是单引用写入仍可能因分配失败而退出。
+
+**（3）`copy_to_user` 与 `do_wait`：处理内核写用户页。** 原 `do_wait()` 直接向 `code_store` 写退出码。用户页进入 COW 后，这次 S 态写入可能触发内核页故障；经物理直映写旧页又会绕过用户 PTE 的写保护。因此将结果写回统一交给 `copy_to_user()`。
+
+写回过程先校验整个地址范围的 VMA 与每个实际 PTE，再完成所有必要的 COW 分离，最后重新取得当前 PTE 指向的物理页，逐页复制数据。这样不会沿分离前保存的旧物理页指针写入。若第二页分离时内存不足，已经分离的第一页可以保留，但用户内容尚未修改。`user_mem_check()` 继续检查逻辑权限，避免把合法 COW 参数误判为不可写。
+
+```c
+if (code_store != NULL) {
+    int code = proc->exit_code;
+    if (!copy_to_user(current->mm, code_store, &code, sizeof(code)))
+        return -E_INVAL;
+}
+```
+
+上述步骤成功后，`do_wait()` 才摘除进程链接并释放内核栈和 PCB；失败时保留僵尸，允许父进程重试。可信内核调用的 `mm=NULL` 分支继续按原内核地址检查规则工作。
+
+**（4）引用计数、失败回滚与同步。** `page_insert()` 已负责新叶引用增加和被替换旧页的引用减少，COW 路径不重复手动计数。`page_remove()` 先清除 PTE、同步 TLB，再减少引用，引用归零时释放物理页。`exit_mmap()`、`do_exit()` 和 `do_execve()` 的既有机制能够处理共享数据页，保持原实现。
+
+| 失败位置 | 资源处理与父进程状态 |
+| --- | --- |
+| COW 新数据页分配失败 | 原 PTE、内容和引用均保持有效；用户故障由原退出路径结束，copyout 返回失败 |
+| 新页插入失败 | 仅释放尚未取得映射引用的新页，旧映射保留 |
+| fork 部分子映射成功后失败 | `copy_mm` 销毁子 mm，逐项撤销子叶引用并回收页表和 VMA；父已降权页面保留合法 COW |
+| copyout 部分页面分离后失败 | 保留内容不变的已分离页，尚未写用户数据；wait 不收割僵尸 |
+| 一个共享进程退出或 exec | 解除其地址空间持有的映射，其他地址空间继续使用原页；最后一个叶引用解除后释放 |
+
+父页表的失败恢复采用语义回滚：页面内容和逻辑写权限保持有效，已设置的 COW 标记允许后续写入恢复。不能把父进程所有 COW 页统一改回可写，因为部分页面在本次 fork 前就已与其他后代共享。
+
+恢复和写回辅助函数在单核关中断、不调度的段内完成检查与提交。它们不新增可能调用 `schedule()` 的 `mm_lock` 等待，以免 `do_wait()` 持有的僵尸指针跨调度失效；普通 fork 保留原有父 mm 锁。该设计依赖当前分配器不阻塞，未来引入多核或内核抢占时需要重新检查同步约束。
+
+**（5）COW 状态转换。** 下表中的引用数针对受管理的用户数据页叶映射，C 表示 `PTE_COW`。
+
+| 页面状态 | PTE 与引用 | 触发事件 | 转换结果 |
+| --- | --- | --- | --- |
+| 独占可写 | W=1、C=0，通常 ref=1 | 普通 fork | 父子同 PA，双方 W=0、C=1，ref 增加 1 |
+| 共享 COW | W=0、C=1、ref>1 | 合法首次写入 | 写者新 PA、W=1、C=0、新 ref=1；旧页 ref 减少 1 |
+| 单引用 COW | W=0、C=1、ref=1 | 合法首次写入 | 完整复制为私有可写页，旧页 ref 降为 0 并释放 |
+| 复制后私有可写 | W=1、C=0、ref=1 | 后续写入 | 直接写当前页，不重复复制 |
+| 原始只读 | W=0、C=0 | fork / 写入 | fork 共享并增加引用；写入按非法访问退出 |
+| 已有 COW | W=0、C=1 | 再次 fork | 共享原页并保持写保护，ref 增加 1 |
+| 未映射 | 无有效用户叶 | fork | 保持映射空洞 |
+| 解除映射 | 原有效叶 | exit / exec / unmap | 清除当前叶，ref 减少 1，归零后释放 |
+| 错误状态 | W+C 同时置位、缺权限或非法地址 | 故障恢复 | 拒绝扩权；U 态退出，S 态 panic |
+| 分离失败 | 原 COW 映射有效 | 分配失败 | 提交前 PTE、引用和内容不变 |
+
+#### 4.5.4 Spec 与 Prompt
+
+本模块以“共享时不可直接写、写入后快照隔离、引用随映射守恒”为验收依据。开发提示词沿用前述四区块结构，将普通私有复制、共享 mm、原始只读映射及失败路径分别约束。
+
+| 提示词部分 | 设计要求与实现对应 |
+| --- | --- |
+| `[PROMPT]` | 在现有 Lab5 上局部实现可运行 COW，保留既有基础修复、ABI、调度语义和数据结构布局；不重构内存或进程框架 |
+| `[RELY]` | 先核对 VMA 权限、PTE 软件位、`page_insert/page_remove` 的引用副作用、Trap 保存字段及 exit/exec 回收契约 |
+| `[GUARANTEE]` | 普通 fork 建立独立管理结构和共享用户页；合法写故障恢复；CLONE_VM 保留共享 mm；内核写回遵守 COW；测试包含物理页与引用证据 |
+| `[SPECIFICATION]` | 分别规定原可写、原只读、已有 COW、空洞、部分失败、单引用、内核写回、退出/exec 及资源不足的行为 |
+
+**Pre-Condition：** 当前进程具有合法用户地址空间，子进程正建立独立页表；物理页分配、页表映射、VMA 检查、引用计数和 Trap 返回路径可用。页故障帧包含原因、地址、PC 和陷入前特权级。
+
+**Post-Condition：** 普通 fork 的可写私有页以只读 COW 状态共享，原只读权限保持；合法首次写入后仅当前地址空间获得私有可写页，并从原故障指令继续。引用计数与映射关系一致，失败不产生悬空映射，exit/exec 可沿原路径释放共享页引用。
+
+**Cases：** 核对父子先后写入、多代 fork、单引用 COW 的完整复制、只执行页共享及空洞保留；拒绝原只读页、内核地址和非法 PTE 的写授权；检查分配失败与部分克隆回滚、跨页结果写回、wait 失败后重试，以及 CLONE_VM 的引用和写入可见性。Dirty COW 部分区分受控页面身份模型与 Linux 漏洞真实复现。
+
+#### 4.5.5 实现及验证过程
+
+**（1）复核依赖与构建。** 实现前核对 `page_insert/page_remove` 已自动维护叶引用，确认 exit 和 exec 的清理流程能够减少共享引用；需要适配的是内核用户内存写回。完成修改后，在临时源码副本交叉编译内核和全部用户程序，原评分器、用户用例和构建规则保持原样。以下为实现阶段实际使用的构建与启动命令，测试记录日期为 2026-12-02。
+
+```sh
+make -j4 -C /tmp/lab5-cow-qqyr71a8/after
+# 在专项测试临时副本中选择用户程序
+make -j4 build-cowtest
+make -j4 build-cowexec
+# 每次构建对应程序后，以以下参数分别启动
+/opt/qemu-4.1.1/bin/qemu-system-riscv64 -machine virt -nographic \
+  -bios default -device loader,file=bin/ucore.img,addr=0x80200000
+```
+
+专项程序把目标数组按 4096 字节对齐，父进程先写入 7，fork 后子进程先检查共享映射，再写入 99；父进程等待后校验原值仍为 7。内核观测同时读取父子页表和 Page 描述符，以区分 COW 与立即复制。分配失败注入、物理页观测和测试版页表查询回调仅加入临时副本，生产内核没有这些测试分支。
+
+**（2）物理共享、页面分离与状态转换。** 对专用目标页的实际串口记录如下。PTE 中 `0x100` 为 COW，`0x004` 为 W；物理地址随内核映像布局变化，测试判断共享、分离、权限和引用关系。
+
+```text
+COW physical phase=1 pid=3 pa=804ed000 pte=2013b5d3 ref=2
+COW physical phase=2 pid=3 pa=805fa000 pte=2017e8d7 ref=1
+COW physical phase=3 pid=2 pa=804ed000 pte=2013b5d3 ref=1
+COW physical phase=4 pid=2 pa=804ef000 pte=2013bcd7 ref=1
+COW physical phase=7 pid=6 pa=805f7000 pte=2017ddd3 ref=3
+COW physical checks PASS
+```
+
+phase1 的内核断言确认父子 mm 与根页表不同、目标 PA 相同、双方 COW=1/W=0 且 ref=2；phase2 确认子页变为新 PA、W=1/COW=0、ref=1，父页仍保存 7。子退出后，phase3 的父页是单引用 COW；phase4 写入后 PA 改变，验证了统一完整复制策略。phase7 检查三代进程同时共享一个目标页，引用数为 3。
+
+| 测试输入 | 检查方法与实际结果 |
+| --- | --- |
+| fork 后目标页暂不写入 | 内核检查同 PA、双方写保护和 ref=2，通过 |
+| 子先写、父先写、父子均写 | 子写 99、父写 11、另一快照保留原值；对应 PTE/PA 分离，通过 |
+| 父 fork 前预热可写 TLB，fork 后立即写 | 子仍保留原值，父建立私有页，验证父降权同步，通过 |
+| 三代 fork 与单引用页写入 | 分别检查 ref=3 和单引用写后 PA 变化，通过 |
+| 子执行 `amoadd.w` | 子取得原值 5 并写成 8，父仍为 5，通过 |
+| 只执行页与已有 COW 源 | 前者共享且无 R/W/COW，后者立即复制得到独立可写页，通过 |
+
+**（3）失败路径、内核写回与资源回收。** 临时分配器通过分配预算控制真实 `alloc_pages` 失败，不依靠伪造错误返回后的打印判断。
+
+| 测试条件 | 实际观察结果 |
+| --- | --- |
+| 跨 2 MiB 边界建立子映射，第二张目标表分配失败 | 首叶共享后正确销毁子 mm，子引用撤销，父保留合法 COW，通过 |
+| COW 新页分配失败 | 返回前原 PTE、引用、内容和空闲页保持；U 态故障由父 wait 收到 `-E_FAULT`，通过 |
+| 真实 `do_fork` 使用 0/1/2/3 四档分配预算 | 均返回 `-E_NO_MEM`，无子发布，引用与空闲页恢复，通过 |
+| 4 字节退出码从页尾跨两页写回 | 两张 COW 页分别分离，写回 `0x12345678`，通过 |
+| copyout 第二页分离时 OOM | 用户内容尚未写入；恢复分配后重试成功，通过 |
+| wait 写回时 OOM | 返回 `-E_INVAL`，同一僵尸仍可查找；重试写回 55 后正常收割，通过 |
+| 同一物理页建立两个虚拟映射并依次解除 | 两个叶映射计两份引用，最后解除后释放，通过 |
+| SLOB 预热后创建并销毁测试地址空间 | 空闲页恢复至 31517，核对该组映射和页表资源释放，通过 |
+
+```text
+COW partial fork rollback PASS
+COW copyout cross-page OOM/hole PASS
+COW references/final release PASS free=31517
+COW wait OOM retains zombie/retry PASS
+COW do_fork allocation failures PASS stages=4
+COW user fault OOM preserves mapping PASS epc=800b9a
+```
+
+**（4）进程生命周期、异常拒绝与原版回归。** 专项程序完成 16 轮 `fork → write → yield → exit → wait`，并检查 kill、CLONE_VM 共享及父子分别 exec。CLONE_VM 用独立内核栈的工作线程验证：mm_count 增加而叶引用不增加，写入 88 可被同 mm 使用者观察，线程退出后原地址空间仍有效。exec 用内存中的 hello ELF 替换父、子映像，输出分别保持 PID 2 和 PID 3；坏 ELF 返回后原程序继续执行。
+
+用户向文本页、地址 0、内核地址和栈保护页写入均以 `-E_FAULT` 退出。专项用户程序共记录 5 次不可恢复 Trap，包含上述 4 次非法写和 1 次注入 OOM；合法 COW 恢复不进入致命打印。独立的内核故障用例记录 `status=0x46100`、`cause=0xf`，一次 Trap 后进入 `unhandled kernel page fault`；8 秒超时用于停止 monitor，返回 124 符合该用例预期。
+
+| 回归组 | 实际结果 |
+| --- | --- |
+| 12 项重点用户程序 | exit、hello、forktest、forktree、waitkill、yield、pgdir、faultread、faultreadkernel、testbss、badarg、spin 均构建成功、退出 0 并完成回收；三个非法访问程序各一次 Trap |
+| 原版 Lab5 自动评分 | badsegment、divzero、softint、faultread、faultreadkernel、hello、testbss、pgdir、yield、badarg、exit、spin、forktest，13 项 result/output 均 OK，总分 130/130 |
+
+原版评分在另一份临时源码副本中使用原注入器和评分脚本执行：
+
+```sh
+cd /tmp/lab5-cow-qqyr71a8/score-approved
+python3 tools/inject.py /tmp/lab5-cow-qqyr71a8/score-approved
+QEMU=/opt/qemu-4.1.1/bin/qemu-system-riscv64 timeout 240s sh tools/grade.sh
+```
+
+首次受限环境运行因 QEMU/GDB 无法创建 TCP 套接字产生 `no $qemu_out`，未取得有效功能评分；在允许监听本机端口的环境重跑后，脚本退出 0 并得到以下结果。评分判据保持原样。
+
+```text
+COW exec child before pid=3
+I am process 3.
+hello pass.
+COW exec parent isolation PASS pid=2
+I am process 2.
+hello pass.
+COW user lifecycle PASS
+Total Score: 130/130
+```
+
+上述 exec、专项完成标记与评分行分别来自对应测试运行，并非同一次启动的连续输出。
+
+**（5）Dirty COW 分析与受控模型。** [Dirty COW 项目说明](https://dirtycow.ninja/) 将 CVE-2016-5195 描述为 Linux 私有只读映射 COW 处理中的竞争。相关修复保留写入意图，并重新验证先前 COW 操作与当前 PTE 状态的对应关系，可参见包含上游提交原文的 [修复记录](https://lists.xenproject.org/archives/html/xen-devel/2016-10/msg01969.html)。
+
+本内核具备匿名用户页、fork 和内核直映访问，但缺少文件页缓存、私有文件 mmap、madvise 丢弃重取、get_user_pages 固定/强制写重试及 `/proc/self/mem`，不具备等价复现 Linux 漏洞的条件。实验在隔离内核中构造两个真实 mm：共享目标页后保存旧页直映指针，执行 COW 分离，再故意通过旧指针写入，断言另一快照被污染；随后通过正确的 `copy_to_user()` 写当前映射，断言另一快照不变。实际输出为：
+
+```text
+COW controlled stale-identity model PASS (not Linux CVE reproduction)
+```
+
+该模型验证了页面身份与最终写入对象必须一致，属于受控状态变化实验。生产实现以不调度的临界段和写前重新取得 PTE 保证这一约束。实验未执行宿主提权程序。
+
+本模块已完成当前单核、4 KiB 匿名私有页的 COW 与回归验证。单引用原地恢复优化未启用；多核、swap、文件映射、全部分配点的穷举失败和长期压力未验证。后续若引入内核抢占或阻塞式分配，需要重新检查页面身份、引用和 TLB 同步，不应直接沿用当前单核条件。
+
+---
+
 ## 五、测试与验证
 
 **成员 A 基础功能验证口径（2026-11-30 补充）。** 本章既有输出保留；A1～A4 的实现与测试增补见 4.1、4.3。2026-11-25 的最终基础代码验收结果已整理于 4.1.5：I01～I05 已修复，原版 130/130 与 12 项联合回归均有记录。11 月 22 日模块交付中的 0/130、pgdir/exec 缺失及 dup_mmap 占位属于早期阶段。

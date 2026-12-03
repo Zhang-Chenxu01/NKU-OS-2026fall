@@ -941,7 +941,9 @@ int do_wait(int pid, int *code_store)
             // Collect the exit code and return the zombie to the allocator.
             if (code_store != NULL)
             {
-                *code_store = proc->exit_code;
+                int code = proc->exit_code;
+                if (!copy_to_user(current->mm, code_store, &code, sizeof(code)))
+                    return -E_INVAL; // retain the zombie for a later successful wait
             }
             local_intr_save(intr_flag);
             unhash_proc(proc);

@@ -47,6 +47,8 @@ void load_esp0(uintptr_t esp0);
 struct Page *pgdir_alloc_page(pde_t *pgdir, uintptr_t la, uint32_t perm);
 void unmap_range(pde_t *pgdir, uintptr_t start, uintptr_t end);
 void exit_range(pde_t *pgdir, uintptr_t start, uintptr_t end);
+// share=true: private COW clone; false: eager copy. CLONE_VM shares the mm.
+// Partial destination mappings belong to the caller's mm teardown on failure.
 int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share);
 
 void print_pgdir(void);

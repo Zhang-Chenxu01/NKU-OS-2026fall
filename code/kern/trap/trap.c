@@ -13,6 +13,7 @@
 #include <sched.h>
 #include <syscall.h>
 #include <error.h>
+#include <vmm.h>
 
 #define TICK_NUM 100
 #define SHUTDOWN_AFTER 3  // 2411566：累计输出三次时钟统计后请求关机。
@@ -182,8 +183,9 @@ void exception_handler(struct trapframe *tf) {
         case CAUSE_FETCH_PAGE_FAULT:
         case CAUSE_LOAD_PAGE_FAULT:
         case CAUSE_STORE_PAGE_FAULT:
-            // Lab5 eagerly maps user pages; no recoverable page-fault path
-            // exists yet. Do not retry an instruction that cannot complete.
+            if (tf->cause == CAUSE_STORE_PAGE_FAULT && !trap_in_kernel(tf) &&
+                current != NULL && cow_resolve_write(current->mm, tf->badvaddr) == 0)
+                break; // retry the original store/AMO at the unchanged epc
             print_trapframe(tf);
             if (!trap_in_kernel(tf) && current != NULL) {
                 do_exit(-E_FAULT);

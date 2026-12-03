@@ -336,7 +336,15 @@ int dup_mmap(struct mm_struct *to, struct mm_struct *from)
         //    child as well, so no page is fabricated here.
         if (vma->vm_flags & (VM_READ | VM_WRITE | VM_EXEC))
         {
-            ret = copy_range(to->pgdir, from->pgdir, vma->vm_start, vma->vm_end, 0);
+            // PTE write authorization must agree with the logical VMA rights.
+            for (uintptr_t va = vma->vm_start; va < vma->vm_end; va += PGSIZE)
+            {
+                pte_t *pte = get_pte(from->pgdir, va, 0);
+                if (pte != NULL && (*pte & (PTE_W | PTE_COW)) &&
+                    !(vma->vm_flags & VM_WRITE))
+                    return -E_INVAL;
+            }
+            ret = copy_range(to->pgdir, from->pgdir, vma->vm_start, vma->vm_end, 1);
             if (ret != 0)
             {
                 return ret;
@@ -375,14 +383,108 @@ bool copy_from_user(struct mm_struct *mm, void *dst, const void *src, size_t len
     return 1;
 }
 
+// Call only in a single-hart, interrupt-disabled section which cannot schedule.
+static pte_t *user_write_pte(struct mm_struct *mm, uintptr_t addr)
+{
+    if (mm == NULL || mm->pgdir == NULL || !user_mem_check(mm, addr, 1, 1))
+        return NULL;
+    pte_t *pte = get_pte(mm->pgdir, addr, 0);
+    if (pte == NULL || (*pte & (PTE_V | PTE_U | PTE_R)) !=
+                               (PTE_V | PTE_U | PTE_R))
+        return NULL;
+    // W and COW are mutually exclusive; genuine read-only leaves are rejected.
+    if ((*pte & (PTE_W | PTE_COW)) != PTE_W &&
+        (*pte & (PTE_W | PTE_COW)) != PTE_COW)
+        return NULL;
+    uintptr_t pa = PTE_ADDR(*pte);
+    if (PPN(pa) < nbase || PPN(pa) >= npage)
+        return NULL;
+    struct Page *page = pte2page(*pte);
+    if (PageReserved(page) || PageProperty(page) || page_ref(page) <= 0)
+        return NULL;
+    return pte;
+}
+
+static int cow_resolve_write_locked(struct mm_struct *mm, uintptr_t addr)
+{
+    pte_t *pte = user_write_pte(mm, addr);
+    if (pte == NULL || !(*pte & PTE_COW))
+        return -E_FAULT;
+    pte_t old = *pte;
+    struct Page *page = alloc_page();
+    if (page == NULL)
+        return -E_NO_MEM;
+    // Always copy, including a single remaining mapping. No exclusive-ref guess.
+    memcpy(page2kva(page), page2kva(pte2page(old)), PGSIZE);
+    uint32_t perm = (old & (PTE_U | PTE_R | PTE_X)) | PTE_W | PTE_A | PTE_D;
+    int ret = page_insert(mm->pgdir, page, ROUNDDOWN(addr, PGSIZE), perm);
+    if (ret != 0)
+        free_page(page); // insert failed without acquiring this page's reference
+    else if (perm & PTE_X)
+        asm volatile("fence.i" ::: "memory");
+    return ret;
+}
+
+int cow_resolve_write(struct mm_struct *mm, uintptr_t addr)
+{
+    bool intr_flag;
+    local_intr_save(intr_flag);
+    int ret = cow_resolve_write_locked(mm, addr);
+    local_intr_restore(intr_flag);
+    return ret;
+}
+
+static bool copy_to_user_locked(struct mm_struct *mm, void *dst,
+                                const void *src, size_t len)
+{
+    uintptr_t start = (uintptr_t)dst;
+    if (!user_mem_check(mm, start, len, 1))
+        return 0;
+    if (mm == NULL)
+    {
+        memcpy(dst, src, len); // trusted kernel callers retain their old contract
+        return 1;
+    }
+
+    uintptr_t end = start + len;
+    // Validate the whole range before changing any mapping or user data.
+    for (uintptr_t va = start; va < end; va = ROUNDDOWN(va, PGSIZE) + PGSIZE)
+        if (user_write_pte(mm, va) == NULL)
+            return 0;
+    // An OOM can leave earlier pages privately mapped, with unchanged contents.
+    for (uintptr_t va = start; va < end; va = ROUNDDOWN(va, PGSIZE) + PGSIZE)
+        if ((*get_pte(mm->pgdir, va, 0) & PTE_COW) &&
+            cow_resolve_write_locked(mm, va) != 0)
+            return 0;
+
+    const unsigned char *in = src;
+    while (start < end)
+    {
+        // Resolve identity again after COW; never write via a stale frame pointer.
+        pte_t *pte = get_pte(mm->pgdir, start, 0);
+        size_t count = PGSIZE - PGOFF(start);
+        if (count > end - start)
+            count = end - start;
+        memcpy((unsigned char *)page2kva(pte2page(*pte)) + PGOFF(start), in, count);
+        *pte |= PTE_A | PTE_D;
+        tlb_invalidate(mm->pgdir, start);
+        if (*pte & PTE_X)
+            asm volatile("fence.i" ::: "memory");
+        start += count;
+        in += count;
+    }
+    return 1;
+}
+
 bool copy_to_user(struct mm_struct *mm, void *dst, const void *src, size_t len)
 {
-    if (!user_mem_check(mm, (uintptr_t)dst, len, 1))
-    {
-        return 0;
-    }
-    memcpy(dst, src, len);
-    return 1;
+    // No mm lock wait here: do_wait may hold a pointer to a matching zombie.
+    // These paths allocate without sleeping and cannot switch to another hart.
+    bool intr_flag;
+    local_intr_save(intr_flag);
+    bool ret = copy_to_user_locked(mm, dst, src, len);
+    local_intr_restore(intr_flag);
+    return ret;
 }
 
 

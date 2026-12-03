@@ -61,6 +61,8 @@ extern struct mm_struct *check_mm_struct;
 bool user_mem_check(struct mm_struct *mm, uintptr_t start, size_t len, bool write);
 bool copy_from_user(struct mm_struct *mm, void *dst, const void *src, size_t len, bool writable);
 bool copy_to_user(struct mm_struct *mm, void *dst, const void *src, size_t len);
+// Recover only a logically writable, valid user COW leaf; never schedules.
+int cow_resolve_write(struct mm_struct *mm, uintptr_t addr);
 
 static inline int
 mm_count(struct mm_struct *mm)
