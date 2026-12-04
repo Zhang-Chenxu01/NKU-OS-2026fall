@@ -1081,14 +1081,197 @@ COW controlled stale-identity model PASS (not Linux CVE reproduction)
 
 ---
 
+### 4.6 Challenge 2：用户程序预加载机制分析
+
+#### 4.6.1 用户程序预加载时机
+
+本实验中，用户程序经历“构建时内嵌、启动时进入物理内存、exec 时建立用户映像”三个环节。题目所说的预先加载，指用户 ELF 文件的字节已经随内核镜像进入客户机物理内存；用户程序实际使用的页表、代码页、数据页和用户栈随后由内核装载器建立。
+
+**（1）生成独立用户 ELF。** [Makefile](../code/Makefile) 通过 `USRCDIR=user` 收集用户程序，`ULIBDIR=user/libs` 收集用户库；[function.mk](../code/tools/function.mk) 中的 `cc_template` 将 C 和汇编源文件交叉编译为目标文件。每个 `user/*.c` 分别与用户启动代码、用户库及选定的公共库链接，生成 `obj/__user_<程序名>.out`。例如 `user/exit.c` 对应 `obj/__user_exit.out`。`UOBJS` 显式排除 SBI 和内核 readline，用户程序通过系统调用使用内核服务。
+
+用户 ELF 的关键链接规则为：
+
+```make
+$(LD) $(LDFLAGS) -T tools/user.ld -o $@ $(UOBJS) $(1)
+```
+
+该行位于 `uprog_ld` 模板，`$(1)` 在模板展开后是当前用户程序的目标文件。[user.ld](../code/tools/user.ld) 指定 RISC-V 架构、入口符号及用户虚拟链接位置：
+
+```ld
+OUTPUT_ARCH(riscv)
+ENTRY(_start)
+SECTIONS {
+    . = 0x800020;
+    /* 后续依次布置 .text、.rodata、按页对齐的 .data 和 .bss */
+}
+```
+
+`0x00800020` 是本用户链接脚本的起始虚拟地址，不能解释为 QEMU 放置内核镜像的物理地址。实际装载位置与入口还由所生成 ELF 的程序头和 `e_entry` 给出。用户入口 `_start` 定义在 [initcode.S](../code/user/libs/initcode.S)，调用 `umain`，后者调用用户 `main` 并以其返回值执行 exit。
+
+**（2）将完整 ELF 作为内核数据链接。** 用户 ELF 被加入 `USER_BINS`，参与下列内核构建规则：
+
+```make
+$(kernel): $(KOBJS) $(USER_BINS)
+    $(LD) $(LDFLAGS) -T tools/kernel.ld -o $@ $(KOBJS) \
+        --format=binary $(USER_BINS) --format=default
+
+$(UCOREIMG): $(kernel)
+    $(OBJCOPY) $(kernel) --strip-all -O binary $@
+```
+
+`--format=binary` 使链接器把每个用户 `.out` 的完整文件内容视作数据输入，保留其内部 ELF 头、程序头和段的文件数据，而非将用户目标代码直接作为内核函数链接。输入数据进入内核 `.data`，由 [kernel.ld](../code/tools/kernel.ld) 在内核高地址布局中安排位置。对 `obj/__user_exit.out`，链接器生成：
+
+```text
+_binary_obj___user_exit_out_start
+_binary_obj___user_exit_out_end
+_binary_obj___user_exit_out_size
+```
+
+`start/end` 标识内嵌数据块的边界，`size` 是表示字节数的绝对符号。文件名中的目录分隔符和点转换为下划线，形成当前宏使用的符号名。外层 `objcopy` 将 `bin/kernel` 转为原始镜像 `bin/ucore.img`；内嵌 ELF 此时已是普通数据，因此其文件字节也保留在镜像中。构建阶段完成的是主机磁盘上的镜像组织，尚未在客户机中创建进程。
+
+**（3）QEMU 将内核及其内嵌 ELF 放入物理内存。** 当前 Makefile 的实际启动参数是：
+
+```sh
+qemu-system-riscv64 -machine virt -nographic -bios default \
+  -device loader,file=bin/ucore.img,addr=0x80200000
+```
+
+这里的装入操作由 QEMU 通用 loader 设备完成：将原始 `ucore.img` 从客户机物理地址 `0x80200000` 开始放入内存。内嵌用户 ELF 随同这个镜像进入内存，没有额外的用户 ELF 启动参数。该行为可对应到 [QEMU 4.1.1 generic-loader.c](https://raw.githubusercontent.com/qemu/qemu/v4.1.1/hw/core/generic-loader.c) 的原始镜像加载路径。`-bios default` 在本实验的 RISC-V virt 启动路径中使用 OpenSBI 固件，承担固件初始化及后续控制转交；镜像文件向 RAM 的放置由 QEMU 完成。[QEMU 4.1.1 virt.c](https://raw.githubusercontent.com/qemu/qemu/v4.1.1/hw/riscv/virt.c)
+
+该 loader 参数未指定 `cpu-num`，其作用是装入文件，不据此直接设置用户程序 PC。此时用户 ELF 是内核镜像内的一段数据，对应的用户进程尚未创建，用户段和用户栈也未映射。内核随后执行启动与初始化，才进入进程创建流程。
+
+#### 4.6.2 用户程序装载流程
+
+本节关注内存中 ELF 的来源与使用时机；ELF 合法性、段边界、权限和 BSS 的详细实现见 4.2.3。
+
+**（1）由内核线程选择和定位 ELF。** [proc.c](../code/kern/process/proc.c) 中，`proc_init()` 建立 idle，并创建执行 `init_main` 的 init 内核线程；`init_main()` 再创建执行 `user_main` 的子内核线程。首次用户程序装载由 `user_main` 发起：
+
+```c
+static int user_main(void *arg)
+{
+#ifdef TEST
+    return KERNEL_EXECVE2(TEST, TESTSTART, TESTSIZE);
+#else
+    return KERNEL_EXECVE(exit);
+#endif
+}
+```
+
+默认执行 `exit`。`make build-hello` 等目标通过 `-DTEST`、`-DTESTSTART`、`-DTESTSIZE` 在构建时选定其他程序，`TESTSTART/TESTSIZE` 指向相应的内嵌符号。因此，这里的程序选择依据是构建参数和链接符号。
+
+```c
+#define KERNEL_EXECVE(x) ({                                    \
+    extern unsigned char _binary_obj___user_##x##_out_start[], \
+        _binary_obj___user_##x##_out_size[];                   \
+    __KERNEL_EXECVE(#x, _binary_obj___user_##x##_out_start,    \
+                    _binary_obj___user_##x##_out_size);        \
+})
+```
+
+`KERNEL_EXECVE2` 接受构建参数指定的起点和大小符号，最终同样进入 `__KERNEL_EXECVE`。该宏把大小符号转换成 `size_t` 数值，再调用 `kernel_execve(name, binary, size)`；没有把 `_size` 当成内存中的长度变量解引用。`name` 用于进程名称，`binary/size` 给出已经驻留内存的 ELF 缓冲区，不进行文件路径查找。
+
+**（2）从内核中的源文件字节建立用户页。** 调用链为：
+
+```text
+proc_init → init_main → user_main
+    → KERNEL_EXECVE / KERNEL_EXECVE2
+    → kernel_execve → do_execve → load_icode
+    → map_elf_segment → alloc_exec_page → pgdir_alloc_page
+```
+
+首次装载前 `current->mm` 为空，线程沿用启动页表；ELF 缓冲区通过内核地址访问。`do_execve()` 将源地址空间信息、ELF 地址和长度传给 `load_icode()`。后者读取 ELF64 文件头和程序头，创建新 `mm`，由 `setup_pgdir()` 分配独立根页表并继承内核映射，然后按 `PT_LOAD` 的 `p_va/p_memsz` 建立 VMA。
+
+每个用户段需要的物理页在这一步由 `alloc_exec_page()` 分配并清零，再通过页表映射到目标用户虚拟地址。装载器只复制文件数据与该页的交集；核心调用为：
+
+```c
+read_exec_data(source_mm,
+    (unsigned char *)page2kva(page) + PGOFF(copy_start),
+    binary + ph->p_offset + (copy_start - ph->p_va),
+    copy_end - copy_start);
+```
+
+因此，源 ELF 字节先保存在内核镜像的数据区，目标代码页和数据页则是运行时新分配的用户页；本装载器通过复制建立用户映像。`p_memsz` 超过 `p_filesz` 的区域依靠新页预先清零形成 BSS，用户 BSS 的全部零字节无需存放在内嵌 ELF 的文件数据中。
+
+用户栈也在装载期间建立：登记 256 页栈 VMA，最低一页作为保护页保持未映射，其余 255 页立即分配。当前 exec 对程序段和非保护栈页采用立即分配方式。4.5 的 COW 优化作用于后续 fork 复制，并未把首次 exec 改成需求分页。
+
+**（3）安装地址空间并进入用户态。** `load_icode()` 设置新 Trap 帧的 `epc=elf.e_entry`、`sp=USTACKTOP`，清除 `SSTATUS_SPP` 以返回 U 态。新映像完整建立后，`do_execve()` 更新当前进程的 `mm/pgdir` 与 Trap 帧，写入 Sv39 `satp`，执行 TLB 和指令同步。首次启动的 `kernel_execve()` 随后沿以下路径恢复现场：
+
+```text
+forkrets(current->tf) → __trapret → sret
+    → ELF e_entry 对应的 _start → umain → main
+```
+
+真正开始执行用户程序的时刻是 `sret` 返回 U 态、从用户 ELF 入口取指时。执行新映像的是原 `user_main` 所在线程转换而来的进程，其 PID 与内核栈沿用原对象；exec 安装新程序映像本身不再创建一个额外进程。
+
+#### 4.6.3 与常见操作系统的区别
+
+以下以具备 MMU、文件系统和需求分页的常见 Linux 系统为主要对照。Linux 的 `execve` 通过路径定位可执行对象并替换当前进程映像；ELF 装载器可以为程序段建立文件支持的虚拟映射，并根据 `PT_INTERP` 处理动态解释器。依据 [execve(2)](https://man7.org/linux/man-pages/man2/execve.2.html) 与 [Linux v6.12 ELF 装载器](https://raw.githubusercontent.com/torvalds/linux/v6.12/fs/binfmt_elf.c)。
+
+| 对比项目 | 当前 Lab5 ucore | 常见 Linux 等系统中的典型方式 |
+| --- | --- | --- |
+| 可执行文件来源 | 用户源码先生成 ELF，再作为数据参与内核镜像链接 | 独立编译、安装的可执行文件，通过文件系统等执行接口获取 |
+| 用户程序存储位置 | 主机上存在独立 ELF；客户机启动后，源 ELF 数据驻留内核镜像区域 | 程序通常保存于文件系统，文件可位于块设备、网络或内存文件系统 |
+| 程序何时进入内存 | 源 ELF 随内核启动镜像预先进入 RAM；exec 时再复制为用户页 | exec 读取必要元数据并建立映像；程序页可在访问时调入，也可能已在缓存中 |
+| 可执行文件定位 | `_binary_*_start/_size` 链接符号及构建参数 | 路径、文件描述符等执行接口与文件对象 |
+| 程序映像创建 | `kernel_execve/do_execve` 读取内存 ELF，由 `load_icode` 建立新 mm | exec 类接口替换当前进程映像，内核装载器和必要的动态链接器协作 |
+| 虚拟地址空间建立 | 使用当前固定链接布局，按段登记 VMA 并建立用户页表映射 | 建立文件支持和匿名区域，可按可执行文件类型及系统策略使用地址随机化 |
+| 代码段与数据段装入 | 分配目标页并复制 `PT_LOAD` 文件数据，剩余内存范围清零 | 文件支持映射结合按需缺页、页缓存及匿名零填充；私有修改可使用 COW |
+| 按需装入 | 首次 exec 立即分配程序段和非保护栈页；fork COW 延迟复制 | 通常支持按需调页，也可按策略预读、预取或预先驻留 |
+| 文件系统依赖 | 首次装载直接使用内核中的 ELF 缓冲区，加载链不依赖文件系统接口 | 常规可执行文件加载依赖文件系统及其文件访问机制 |
+| 动态链接 | 当前装载器拒绝 `PT_INTERP`，用户库在构建时链接 | 可支持动态解释器、共享库及静态链接程序 |
+| 主要设计目的 | 集中验证用户进程、ELF、地址空间、Trap 和系统调用 | 支持独立程序部署、资源利用、保护隔离及多程序运行 |
+
+Linux 的虚拟内存允许只让当前需要的页面驻留物理内存；普通文件映射通常通过页缓存访问，合适的只读文件页可被多个映射复用。由此，建立进程虚拟映像与所有程序页已经驻留物理内存也有明确区别。[Linux 虚拟内存概念](https://docs.kernel.org/admin-guide/mm/concepts.html) · [Linux 页缓存](https://docs.kernel.org/mm/page_cache.html)
+
+具体策略取决于系统、配置和文件类型。例如程序数据可能来自已命中的页缓存，系统可能进行预读，内存文件系统的文件也已位于内存中。不能把常见系统概括成每次 exec 都从磁盘读取整个 ELF，也不能要求所有段在第一条用户指令执行前全部装入物理内存。
+
+#### 4.6.4 采用该方式的原因
+
+**（1）使装载入口与当前实验功能相匹配。** 当前 Lab5 的实际 exec 接口接收 `name/len/binary/size`，装载器已经具备从内存 ELF 建立用户映像的能力。内嵌方式提供确定的起点和长度，让该流程可以在文件系统加载路径完善之前独立工作。
+
+**（2）集中验证进程和特权级转换。** 已驻留的 ELF 缓冲区使实验可以依次验证 VMA 权限、物理页分配、BSS、栈、Trap 帧、页表切换和系统调用。对应模块的错误能够从这些已实现环节定位，无需同时处理文件打开、目录查找和存储设备访问。
+
+**（3）支持固定、可重复的程序选择。** `KERNEL_EXECVE(exit)` 给出默认用户程序，`build-<程序名>` 在构建时选择专项用例。用户 ELF 与匹配的内核代码一起生成镜像，适合按用例重复启动和检查进程生命周期。
+
+**（4）体现教学内核的取舍。** 当前方式需要把待用程序纳入内核构建，修改程序通常伴随重新生成镜像，并且启动时就为内嵌文件字节占用物理内存。完整系统通过独立文件、文件映射和需求分页提高部署灵活性与内存利用率。本实验选择较短的装载链，保留“解析 ELF—建立用户映像—返回用户态”的核心过程，后续再逐步扩展存储和虚拟内存能力。
+
+#### 4.6.5 实验分析与结论
+
+**（1）本轮实际检查。** 本轮执行源码分析和临时副本构建，未启动 QEMU、未执行 GDB，也未重新运行用户程序或评分。将当前 `code/` 复制到 `/tmp/lab5-challenge2-2ijx1e6f/code`，排除原 `obj/bin`，在副本中实际执行：
+
+```sh
+make -j4
+riscv64-unknown-elf-readelf -h -l obj/__user_exit.out
+riscv64-unknown-elf-nm -n bin/kernel
+riscv64-unknown-elf-readelf -S bin/kernel
+```
+
+构建成功。`readelf` 确认 exit 为 ELF64、小端、RISC-V 的 EXEC 文件，入口为 `0x800020`；两个 `PT_LOAD` 分别从虚拟地址 `0x800020` 和 `0x801000` 开始。`nm` 中对应符号为：
+
+```text
+000000000000bfa8 A _binary_obj___user_exit_out_size
+ffffffffc022e090 D _binary_obj___user_exit_out_start
+ffffffffc023a038 D _binary_obj___user_exit_out_end
+```
+
+该 ELF 文件长度为 49064 字节，等于 `end-start` 和 `_size`。本轮还按内核链接基址 `0xffffffffc0200000` 计算内嵌数据在原始镜像中的偏移，对比 `ucore.img` 对应字节与各用户 ELF 文件：15 个用户 ELF 均逐字节相同。exit 的镜像偏移为 `0x2e090`，由当前 loader 参数可推得它在客户机中的源文件存放物理地址为 `0x8022e090`；这是构建产物和加载规则推导的地址，并非 GDB 运行时读数。符号地址随构建布局变化，结论依赖字节和边界关系，而非固定偏移。
+
+这些检查说明，默认选择 exit 执行与镜像中保留哪些 ELF 是两个问题。本次默认构建保留了 15 份用户 ELF 数据，运行时 `user_main` 只选定其中一份建立用户映像。外层镜像转为 raw 后，其内嵌 ELF 字节仍完整存在。
+
+**（2）各阶段的职责。**
+
+| 时刻 | 已完成的工作 | 当前用户程序状态 |
+| --- | --- | --- |
+| 主机编译与链接 | 生成独立用户 ELF，将文件数据并入内核并生成 `ucore.img` | 程序作为镜像内容保存在主机文件中 |
+| QEMU 初始化及装入镜像 | loader 将 `ucore.img` 放到客户机物理地址 `0x80200000` | 源 ELF 字节已在 RAM；尚无该程序的用户 mm 和用户映射 |
+| 内核调度至 user_main 并执行 exec | 通过符号取得 ELF，分配用户页、复制段、建立栈并安装 Trap 帧与页表 | 新用户映像已建立，等待异常返回进入 U 态 |
+| `sret` 返回用户态 | 恢复用户 PC、SP 和特权状态 | 从 `e_entry` 开始实际执行用户程序 |
+
+因此，本实验的**源 ELF 在 QEMU 装入内核镜像时已预先进入物理内存，用户程序运行所需的映像则在 `load_icode` 执行期间建立，用户指令在 `sret` 返回 U 态后开始执行**。内嵌解决程序来源和定位，装载器完成映像创建与权限隔离，Trap 返回完成执行权转换。常见 Linux 将程序来源交给文件系统，并可通过文件支持映射与按需调页组织物理驻留；两者的差异来自当前实验功能范围与完整系统资源管理目标的不同。
+
+---
+
 ## 五、测试与验证
-
-**成员 A 基础功能验证口径（2026-11-30 补充）。** 本章既有输出保留；A1～A4 的实现与测试增补见 4.1、4.3。2026-11-25 的最终基础代码验收结果已整理于 4.1.5：I01～I05 已修复，原版 130/130 与 12 项联合回归均有记录。11 月 22 日模块交付中的 0/130、pgdir/exec 缺失及 dup_mmap 占位属于早期阶段。
-
-原版评分通过与补充测试分别判断：faultread/faultreadkernel/testbss 在修复后各只出现一次页故障并完成回收；pgdir 另外验证真实页表输出及内存不变性。badsegment 保留移植占位，divzero 的 RISC-V 整数除零返回值不单独证明异常退出机制。下文既有“内存全部回收”及页数差异表述，应按 4.3.5 的所有权和覆盖范围解释，不能仅凭 memory pass 推出所有失败路径零泄漏。
-
-本次只整理已有结果并静态核对源码，未新跑评分或用户程序。第（4）GDB 命令保留作计划，A5 的双重 GDB、QEMU 源码与 TCG 分析仍未完成，不能把既有“完整记录见 4.1.5”的引用理解为已有实际调试记录。
-
 
 **（1）构建与评分命令。**
 
