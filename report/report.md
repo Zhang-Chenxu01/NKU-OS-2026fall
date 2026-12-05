@@ -414,152 +414,6 @@ Sv39 page table root=0x00000000804bf000
 
 该根地址取决于当次构建与分配结果。pgdir 的验证同时检查返回 0、真实页表输出及内存状态不变；用户页故障则要求只出现一次故障、父进程收到退出码并完成收割。两者都需要超出前置 pass 文本的观察，才能确认相应服务已经实际完成。
 
-**（4）分支任务：双重 GDB 调试系统调用及返回。** 本项为基础验收之后实际完成的调试，目标是原 `exit` 用户程序自然发起的第一次 `putc('I')`。前述阶段关于尚未执行 GDB 的记录保留其历史含义。本轮完成一次完整往返，再从新 QEMU 进程重复两次；内核、用户程序、系统调用 ABI、Trap 汇编和原评分器均保持原样。
-
-**① 调试环境与三个终端。** 常规 `/opt/qemu-4.1.1/bin/qemu-system-riscv64` 为 stripped，无法直接满足宿主源码级调试。检查本机后，复用已有的 `/home/ice_cold_007/lab2-pagewalk-411/build-qemu-411/riscv64-softmmu/qemu-system-riscv64`，它同为 4.1.1，含完整调试信息，对应源码根为 `/home/ice_cold_007/lab2-pagewalk-411/src/qemu-4.1.1`。该构建保存了 `-O0 -g3 -fno-omit-frame-pointer` 配置，本轮未重新构建 QEMU。
-
-| 终端 | 程序与作用 |
-| --- | --- |
-| A | 带符号 QEMU 4.1.1，显示串口并运行客户机 |
-| B | `riscv64-unknown-elf-gdb` 10.1，查看 uCore、用户代码及 Guest 寄存器 |
-| C | 宿主 `/usr/bin/gdb` 15.1，附加 QEMU，查看运行时函数、调用栈及 `CPURISCVState` |
-
-环境按 `source ~/.bashrc`、`source ~/OS/project/env.sh` 顺序加载，运行于 WSL2。客户机在全新临时副本中用原目标 `make -j4 build-exit` 构建。Makefile 的 `debug` 目标已有 `-s -S`，`gdb` 目标只加载 `bin/kernel` 并连接 localhost:1234；本次沿用其参数，另行加载用户 ELF 符号并使用带宿主符号的 QEMU。实际启动参数为：
-
-```sh
-/home/ice_cold_007/lab2-pagewalk-411/build-qemu-411/riscv64-softmmu/qemu-system-riscv64 \
-  -machine virt -nographic -bios default \
-  -device loader,file=bin/ucore.img,addr=0x80200000 -s -S
-```
-
-当前 `ptrace_scope=1`，启动器仅对即将执行上述命令的 QEMU 进程设置 `PR_SET_PTRACER`，使另一个同用户 GDB 能够附加；未修改系统 sysctl。工具沙箱内 TCP 与 ptrace 分别报 `Operation not permitted`，获准在沙箱外运行后完成调试。
-
-B 加载符号的实际命令为：
-
-```gdb
-file /tmp/lab5-gdb-demo-repeat/code/bin/kernel
-add-symbol-file /tmp/lab5-gdb-demo-repeat/code/obj/__user_exit.out
-set architecture riscv:rv64
-target remote 127.0.0.1:1234
-```
-
-用户 ELF 自带链接地址，因此 `add-symbol-file` 无需指定历史地址。准备脚本通过本次 `objdump -d`，分别查找 `sys_putc` 中唯一的 ecall 和 `__trapret` 中唯一的 sret，生成断点命令。本轮得到 0x800136 与 0xffffffffc0200e32。
-
-**② ecall 前的用户现场。** B 在 ecall 使用硬件断点，命中后删除该断点，避免下一次输出字符重复停住。
-
-```text
-=> 0x800136 <sys_putc+12>: ecall
-pc  0x800136
-a0  0x1e  30
-a1  0x49  73
-sp  0x7ffffee0
-```
-
-`a0=30` 对应 SYS_putc，`a1=73` 对应字符 `I`。其余参数寄存器按当前封装补零。此时 C 读取 QEMU 的模拟 CPU 状态为 `priv=0`、`pc=0x800136`、`mstatus=0x40002`，确认指令来自 U 态。B 的 `$pc` 是 Guest RISC-V 地址，C 的 `$pc` 是宿主 x86-64 地址；C 应通过 `env->pc` 与 `env->priv` 查看模拟处理器的现场。
-
-在 C 设置一次性运行时断点，再让 B 执行一条 `si`：
-
-```gdb
-# 宿主 GDB
- tbreak riscv_cpu_do_interrupt if cs->exception_index == 8
- tbreak helper_raise_exception if exception == 8 && env->priv == 0
- continue
-```
-
-宿主首先命中 `helper_raise_exception(env, exception=8)`，实际调用栈节选如下：
-
-```text
-#0 helper_raise_exception (...) at target/riscv/op_helper.c:39
-#1 code_gen_buffer ()
-#2 cpu_tb_exec (...) at accel/tcg/cpu-exec.c:173
-#3 cpu_loop_exec_tb (...) at accel/tcg/cpu-exec.c:621
-#4 cpu_exec (...) at accel/tcg/cpu-exec.c:732
-```
-
-`helper_raise_exception` 调用 `riscv_raise_exception`，设置 `CPUState.exception_index` 并退出译后代码执行循环。继续后命中 `riscv_cpu_do_interrupt`，其调用者为 `cpu_handle_exception`。该函数根据当前特权级修正 ecall 原因，按 medeleg 决定委派到 S 态，保存 sepc、设置 scause、更新状态位并把 PC 指向 stvec。
-
-C 用 `finish` 越过该函数后的实际输出为：
-
-```text
-Guest priv=1 pc=0xffffffffc0200d68 scause=0x8 sepc=0x800136 mstatus=0x40020
-Guest SPP=0 SPIE=1 SIE=0
-```
-
-其中 sepc 保存发生 ecall 的地址，SPP=0 表示异常前处于 U 态，当前特权级则由 `priv=1` 确认。C 继续后，B 的单步停在 `__alltraps+4`，读到 `scause=8`、`sepc=0x800136`、`sstatus=0x40020`。此版本已执行入口第一条 `csrrw sp,sscratch,sp`，因此 SP 已变为内核栈顶 0xffffffffc04c0000，sscratch 保存用户 SP 0x7ffffee0。宿主异常分发结束处与客户机这一停点相差一条入口指令。
-
-**③ 对应 sret 的返回现场。** 内核沿 `SAVE_ALL → trap → exception_handler → syscall` 处理请求。ecall 分支将 Trap 帧 epc 加 4，sys_putc 输出字符并返回 0；`RESTORE_ALL` 将帧内返回地址写回 sepc，恢复用户寄存器和 SP。B 直接在实际 sret 设置条件临时断点：
-
-```gdb
-thbreak *0xffffffffc0200e32 if $sepc == 0x80013a && (($sstatus >> 8) & 1) == 0
-continue
-```
-
-条件中的 PC 均来自本次反汇编和目标 ecall，演示脚本用自动生成的变量代替上述数值。断点在本次系统调用之后才启用，进一步通过 sepc 和 SPP 排除其他返回，避免命中首次用户程序启动时的 sret。实际现场如下：
-
-```text
-=> 0xffffffffc0200e32 <__trapret+90>: sret
-a0       0
-sp       0x7ffffee0
-sepc     0x80013a
-scause   8
-sstatus  0x40020
-sscratch 0xffffffffc04c0000
-SPP=0 SPIE=1 SIE=0
-```
-
-C 在运行状态下先按 Ctrl+C，再设置 `tbreak helper_sret if env->priv == 1 && (env->mstatus & 0x100) == 0` 并继续；B 对 sret 执行一次 `si`。C 实际命中 `target/riscv/op_helper.c:76` 的 `helper_sret`，调用栈再次包含 `code_gen_buffer → cpu_tb_exec → cpu_loop_exec_tb → cpu_exec`。Helper 读取 sepc，按旧 SPP 恢复 priv，把 SPIE 的旧值写回 SIE，并返回下一条 Guest PC。
-
-```text
-# helper_sret 执行前
-Guest priv=1 pc=0xffffffffc0200e32 sepc=0x80013a mstatus=0x40020
-# finish 后
-Value returned is $1 = 8388922
-Guest priv=0 pc=0xffffffffc0200e32 sepc=0x80013a mstatus=0x40002
-Guest SPP=0 SPIE=0 SIE=1
-```
-
-8388922 即 0x80013a。此刻 C Helper 已返回而 TCG 后续赋值尚未完成，所以 env->pc 暂时仍显示 sret 地址。C 继续后，B 完成单步并实际观察到：
-
-```text
-=> 0x80013a <sys_putc+16>: sext.w a0,a0
-pc 0x80013a
-a0 0
-sp 0x7ffffee0
-Expected user PC=0x80013a, actual=0x80013a, syscall result=0
-```
-
-本次确认了 U→S→U、异常原因 8、返回地址 ecall+4、系统调用返回值 0 和用户 SP 恢复。一个需要按版本说明的现象是：本机 QEMU 4.1.1 的 `helper_sret` 源码明确将 SPIE 清为 0，实测 mstatus 也从 0x40020 变为 0x40002。
-
-**④ TCG Translation 与 Lab2 页表调试的联系。** 本机对应源码中的关键路径为：
-
-| 阶段 | 源码位置与函数 | 本次分析 |
-| --- | --- | --- |
-| ecall 翻译 | `target/riscv/insn_trans/trans_privileged.inc.c:21`，`trans_ecall` | 调用 `generate_exception` 生成异常处理的 TCG 操作 |
-| 异常代码生成 | `target/riscv/translate.c:87`，`generate_exception` | 生成保存 Guest PC 与调用异常 Helper 的代码 |
-| ecall 运行时 | `target/riscv/op_helper.c:37`，`helper_raise_exception` | 译后代码实际运行时触发异常，本次已命中 |
-| 异常交付 | `target/riscv/cpu_helper.c:503`，`riscv_cpu_do_interrupt` | 从执行循环接收异常，更新 CSR、PC 和 priv，本次已命中 |
-| sret 翻译 | `target/riscv/insn_trans/trans_privileged.inc.c:43`，`trans_sret` | 生成 `gen_helper_sret(cpu_pc, cpu_env, cpu_pc)`，将返回值写入 Guest PC |
-| sret 运行时 | `target/riscv/op_helper.c:74`，`helper_sret` | 恢复状态与权限并返回 sepc，本次已命中 |
-
-TCG 将 RISC-V 指令翻译为中间操作，再生成宿主机器码，以 Translation Block 为单位缓存运行。已经翻译的 TB 可以重复使用，因此翻译函数不会在每次执行同一条指令时都必然命中。调用栈中的 `code_gen_buffer` 连接了 Guest 指令与实际运行的宿主代码；本轮选择运行时 Helper 和异常分发断点，仅需两次客户机单步与两次宿主 finish。
-
-Lab2 页表查询调试同样通过宿主 GDB 查看 QEMU 模拟 CPU。译后访存和取指可以通过软件 TLB 快速完成，未命中时进入本机 `riscv_cpu_tlb_fill/get_physical_address` 路径。TB 缓存负责复用指令翻译，软件 TLB 负责缓存地址翻译，二者的缓存效果都会影响慢路径断点是否触发。本轮复用了 Lab2 调试构建，未重新执行其页表查询用例。
-
-**⑤ 实际问题、重复演示与 AI 辅助。**
-
-| 实际问题 | 分析及解决方式 |
-| --- | --- |
-| 常规 QEMU 缺宿主符号 | 先搜索既有构建，找到同版本带符号程序和源码，避免重新构建 |
-| U 态读取 sepc/sstatus 返回 E14 | 本机 GDB Stub 的 CSR 读取仍受权限检查；U 态通过宿主 env 观察，进入 S 态后客户机正常读 CSR |
-| U 态提前设置内核入口断点提示无法访问内存 | 取消预设该断点，用一条 si 进入 Trap 后检查状态；不修改页权限 |
-| 函数入口处 info locals 显示无意义值 | 局部变量尚未初始化，改以参数和直接 CPU 状态字段作为依据，结合 finish 后结果判断 |
-| 客户机等待而宿主停在提示符 | 识别两套 GDB 的暂停关系，先让宿主继续，客户机命令才能完成 |
-| Guest GDB 未编入 Python | 由准备脚本从反汇编生成普通 GDB 命令，现场无需增加插件 |
-
-AI 在本轮实际辅助了环境检查、源码定位、断点脚本生成和错误诊断。遇到 E14、内核入口断点访问失败和 SPIE 读数差异后，依据实际错误与本机源码调整脚本，再重新运行；未将建议命令直接写成已完成记录。
-
-现场流程组织为11步：A启动；B加载并停在ecall；C附加并布置ecall断点；B单步；C完成异常交付；B运行到sret；C中断并布置sret断点；B单步；C完成返回；C解除宿主调试；B解除客户机调试。首轮成功进程PID为678422，后续两次新进程为678978和679101，均观察到相同的Guest PC、返回值和特权级变化。解除调试后，原exit程序继续输出 `waitpid 3 ok.`、`exit pass.`、全部用户退出和内存检查标记，重复验证的QEMU均正常退出0。
-
 ### 4.2 用户进程创建与 ELF 程序装载
 
 **负责人：** 2411566-罗晟皓
@@ -1123,6 +977,16 @@ if (code_store != NULL) {
 
 #### 4.5.5 实现及验证过程
 
+**提交材料与复现（2026-12-06补充）。** COW实现代码位于现有 `code/kern/mm`、`code/kern/process/proc.c`、`code/kern/trap/trap.c` 和 `code/libs/riscv.h`。配套的 [独立设计报告](cow_design.md) 汇总接口、权限模型、状态转换、引用计数及失败处理；[测试用例与说明](../code/tests/cow/README.md) 包含用户测试、内核物理页检查、失败注入和隔离运行器。以上材料随Lab5源码和报告一并提交，测试无需加入正常用户程序目录或修改原评分入口。
+
+在项目根目录运行：
+
+```sh
+python3 code/tests/cow/run.py --regression
+```
+
+运行器在新建临时副本中接入测试并自动构建。本次从该提交路径实际执行，两项专项、一次预期S态panic检查及12项原用户程序回归，共15组均符合预期，结果与串口记录见 [本次测试记录](../code/tests/cow/results/revalidation-2026-12-06/results.json)。2026-12-02的原版130/130评分以 [历史日志](../code/tests/cow/results/historical-grade-2026-12-02.log) 单独保留，本次材料补充未重新执行原版评分。下文保留原实现阶段的设计与测试过程。
+
 **（1）复核依赖与构建。** 实现前核对 `page_insert/page_remove` 已自动维护叶引用，确认 exit 和 exec 的清理流程能够减少共享引用；需要适配的是内核用户内存写回。完成修改后，在临时源码副本交叉编译内核和全部用户程序，原评分器、用户用例和构建规则保持原样。以下为实现阶段实际使用的构建与启动命令，测试记录日期为 2026-12-02。
 
 ```sh
@@ -1417,6 +1281,164 @@ ffffffffc023a038 D _binary_obj___user_exit_out_end
 
 ---
 
+### 4.7 分支任务：双重 GDB 调试系统调用及返回
+
+本项为基础验收之后实际完成的调试，目标是原 `exit` 用户程序自然发起的第一次 `putc('I')`。前述阶段关于尚未执行 GDB 的记录保留其历史含义。本轮完成一次完整往返，再从新 QEMU 进程重复两次；内核、用户程序、系统调用 ABI、Trap 汇编和原评分器均保持原样。
+
+#### 4.7.1 调试环境与三个终端
+
+常规 `/opt/qemu-4.1.1/bin/qemu-system-riscv64` 为 stripped，无法直接满足宿主源码级调试。检查本机后，复用已有的 `/home/ice_cold_007/lab2-pagewalk-411/build-qemu-411/riscv64-softmmu/qemu-system-riscv64`，它同为 4.1.1，含完整调试信息，对应源码根为 `/home/ice_cold_007/lab2-pagewalk-411/src/qemu-4.1.1`。该构建保存了 `-O0 -g3 -fno-omit-frame-pointer` 配置，本轮未重新构建 QEMU。
+
+| 终端 | 程序与作用 |
+| --- | --- |
+| A | 带符号 QEMU 4.1.1，显示串口并运行客户机 |
+| B | `riscv64-unknown-elf-gdb` 10.1，查看 uCore、用户代码及 Guest 寄存器 |
+| C | 宿主 `/usr/bin/gdb` 15.1，附加 QEMU，查看运行时函数、调用栈及 `CPURISCVState` |
+
+环境按 `source ~/.bashrc`、`source ~/OS/project/env.sh` 顺序加载，运行于 WSL2。客户机在全新临时副本中用原目标 `make -j4 build-exit` 构建。Makefile 的 `debug` 目标已有 `-s -S`，`gdb` 目标只加载 `bin/kernel` 并连接 localhost:1234；本次沿用其参数，另行加载用户 ELF 符号并使用带宿主符号的 QEMU。实际启动参数为：
+
+```sh
+/home/ice_cold_007/lab2-pagewalk-411/build-qemu-411/riscv64-softmmu/qemu-system-riscv64 \
+  -machine virt -nographic -bios default \
+  -device loader,file=bin/ucore.img,addr=0x80200000 -s -S
+```
+
+当前 `ptrace_scope=1`，启动器仅对即将执行上述命令的 QEMU 进程设置 `PR_SET_PTRACER`，使另一个同用户 GDB 能够附加；未修改系统 sysctl。工具沙箱内 TCP 与 ptrace 分别报 `Operation not permitted`，获准在沙箱外运行后完成调试。
+
+B 加载符号的实际命令为：
+
+```gdb
+file /tmp/lab5-gdb-demo-repeat/code/bin/kernel
+add-symbol-file /tmp/lab5-gdb-demo-repeat/code/obj/__user_exit.out
+set architecture riscv:rv64
+target remote 127.0.0.1:1234
+```
+
+用户 ELF 自带链接地址，因此 `add-symbol-file` 无需指定历史地址。准备脚本通过本次 `objdump -d`，分别查找 `sys_putc` 中唯一的 ecall 和 `__trapret` 中唯一的 sret，生成断点命令。本轮得到 0x800136 与 0xffffffffc0200e32。
+
+#### 4.7.2 ecall 前的用户现场
+
+B 在 ecall 使用硬件断点，命中后删除该断点，避免下一次输出字符重复停住。
+
+```text
+=> 0x800136 <sys_putc+12>: ecall
+pc  0x800136
+a0  0x1e  30
+a1  0x49  73
+sp  0x7ffffee0
+```
+
+`a0=30` 对应 SYS_putc，`a1=73` 对应字符 `I`。其余参数寄存器按当前封装补零。此时 C 读取 QEMU 的模拟 CPU 状态为 `priv=0`、`pc=0x800136`、`mstatus=0x40002`，确认指令来自 U 态。B 的 `$pc` 是 Guest RISC-V 地址，C 的 `$pc` 是宿主 x86-64 地址；C 应通过 `env->pc` 与 `env->priv` 查看模拟处理器的现场。
+
+在 C 设置一次性运行时断点，再让 B 执行一条 `si`：
+
+```gdb
+# 宿主 GDB
+ tbreak riscv_cpu_do_interrupt if cs->exception_index == 8
+ tbreak helper_raise_exception if exception == 8 && env->priv == 0
+ continue
+```
+
+宿主首先命中 `helper_raise_exception(env, exception=8)`，实际调用栈节选如下：
+
+```text
+#0 helper_raise_exception (...) at target/riscv/op_helper.c:39
+#1 code_gen_buffer ()
+#2 cpu_tb_exec (...) at accel/tcg/cpu-exec.c:173
+#3 cpu_loop_exec_tb (...) at accel/tcg/cpu-exec.c:621
+#4 cpu_exec (...) at accel/tcg/cpu-exec.c:732
+```
+
+`helper_raise_exception` 调用 `riscv_raise_exception`，设置 `CPUState.exception_index` 并退出译后代码执行循环。继续后命中 `riscv_cpu_do_interrupt`，其调用者为 `cpu_handle_exception`。该函数根据当前特权级修正 ecall 原因，按 medeleg 决定委派到 S 态，保存 sepc、设置 scause、更新状态位并把 PC 指向 stvec。
+
+C 用 `finish` 越过该函数后的实际输出为：
+
+```text
+Guest priv=1 pc=0xffffffffc0200d68 scause=0x8 sepc=0x800136 mstatus=0x40020
+Guest SPP=0 SPIE=1 SIE=0
+```
+
+其中 sepc 保存发生 ecall 的地址，SPP=0 表示异常前处于 U 态，当前特权级则由 `priv=1` 确认。C 继续后，B 的单步停在 `__alltraps+4`，读到 `scause=8`、`sepc=0x800136`、`sstatus=0x40020`。此版本已执行入口第一条 `csrrw sp,sscratch,sp`，因此 SP 已变为内核栈顶 0xffffffffc04c0000，sscratch 保存用户 SP 0x7ffffee0。宿主异常分发结束处与客户机这一停点相差一条入口指令。
+
+#### 4.7.3 对应 sret 的返回现场
+
+内核沿 `SAVE_ALL → trap → exception_handler → syscall` 处理请求。ecall 分支将 Trap 帧 epc 加 4，sys_putc 输出字符并返回 0；`RESTORE_ALL` 将帧内返回地址写回 sepc，恢复用户寄存器和 SP。B 直接在实际 sret 设置条件临时断点：
+
+```gdb
+thbreak *0xffffffffc0200e32 if $sepc == 0x80013a && (($sstatus >> 8) & 1) == 0
+continue
+```
+
+条件中的 PC 均来自本次反汇编和目标 ecall，演示脚本用自动生成的变量代替上述数值。断点在本次系统调用之后才启用，进一步通过 sepc 和 SPP 排除其他返回，避免命中首次用户程序启动时的 sret。实际现场如下：
+
+```text
+=> 0xffffffffc0200e32 <__trapret+90>: sret
+a0       0
+sp       0x7ffffee0
+sepc     0x80013a
+scause   8
+sstatus  0x40020
+sscratch 0xffffffffc04c0000
+SPP=0 SPIE=1 SIE=0
+```
+
+C 在运行状态下先按 Ctrl+C，再设置 `tbreak helper_sret if env->priv == 1 && (env->mstatus & 0x100) == 0` 并继续；B 对 sret 执行一次 `si`。C 实际命中 `target/riscv/op_helper.c:76` 的 `helper_sret`，调用栈再次包含 `code_gen_buffer → cpu_tb_exec → cpu_loop_exec_tb → cpu_exec`。Helper 读取 sepc，按旧 SPP 恢复 priv，把 SPIE 的旧值写回 SIE，并返回下一条 Guest PC。
+
+```text
+# helper_sret 执行前
+Guest priv=1 pc=0xffffffffc0200e32 sepc=0x80013a mstatus=0x40020
+# finish 后
+Value returned is $1 = 8388922
+Guest priv=0 pc=0xffffffffc0200e32 sepc=0x80013a mstatus=0x40002
+Guest SPP=0 SPIE=0 SIE=1
+```
+
+8388922 即 0x80013a。此刻 C Helper 已返回而 TCG 后续赋值尚未完成，所以 env->pc 暂时仍显示 sret 地址。C 继续后，B 完成单步并实际观察到：
+
+```text
+=> 0x80013a <sys_putc+16>: sext.w a0,a0
+pc 0x80013a
+a0 0
+sp 0x7ffffee0
+Expected user PC=0x80013a, actual=0x80013a, syscall result=0
+```
+
+本次确认了 U→S→U、异常原因 8、返回地址 ecall+4、系统调用返回值 0 和用户 SP 恢复。一个需要按版本说明的现象是：本机 QEMU 4.1.1 的 `helper_sret` 源码明确将 SPIE 清为 0，实测 mstatus 也从 0x40020 变为 0x40002。
+
+#### 4.7.4 TCG Translation 与 Lab2 页表调试的联系
+
+本机对应源码中的关键路径为：
+
+| 阶段 | 源码位置与函数 | 本次分析 |
+| --- | --- | --- |
+| ecall 翻译 | `target/riscv/insn_trans/trans_privileged.inc.c:21`，`trans_ecall` | 调用 `generate_exception` 生成异常处理的 TCG 操作 |
+| 异常代码生成 | `target/riscv/translate.c:87`，`generate_exception` | 生成保存 Guest PC 与调用异常 Helper 的代码 |
+| ecall 运行时 | `target/riscv/op_helper.c:37`，`helper_raise_exception` | 译后代码实际运行时触发异常，本次已命中 |
+| 异常交付 | `target/riscv/cpu_helper.c:503`，`riscv_cpu_do_interrupt` | 从执行循环接收异常，更新 CSR、PC 和 priv，本次已命中 |
+| sret 翻译 | `target/riscv/insn_trans/trans_privileged.inc.c:43`，`trans_sret` | 生成 `gen_helper_sret(cpu_pc, cpu_env, cpu_pc)`，将返回值写入 Guest PC |
+| sret 运行时 | `target/riscv/op_helper.c:74`，`helper_sret` | 恢复状态与权限并返回 sepc，本次已命中 |
+
+TCG 将 RISC-V 指令翻译为中间操作，再生成宿主机器码，以 Translation Block 为单位缓存运行。已经翻译的 TB 可以重复使用，因此翻译函数不会在每次执行同一条指令时都必然命中。调用栈中的 `code_gen_buffer` 连接了 Guest 指令与实际运行的宿主代码；本轮选择运行时 Helper 和异常分发断点，仅需两次客户机单步与两次宿主 finish。
+
+Lab2 页表查询调试同样通过宿主 GDB 查看 QEMU 模拟 CPU。译后访存和取指可以通过软件 TLB 快速完成，未命中时进入本机 `riscv_cpu_tlb_fill/get_physical_address` 路径。TB 缓存负责复用指令翻译，软件 TLB 负责缓存地址翻译，二者的缓存效果都会影响慢路径断点是否触发。本轮复用了 Lab2 调试构建，未重新执行其页表查询用例。
+
+#### 4.7.5 实际问题、重复演示与 AI 辅助
+
+| 实际问题 | 分析及解决方式 |
+| --- | --- |
+| 常规 QEMU 缺宿主符号 | 先搜索既有构建，找到同版本带符号程序和源码，避免重新构建 |
+| U 态读取 sepc/sstatus 返回 E14 | 本机 GDB Stub 的 CSR 读取仍受权限检查；U 态通过宿主 env 观察，进入 S 态后客户机正常读 CSR |
+| U 态提前设置内核入口断点提示无法访问内存 | 取消预设该断点，用一条 si 进入 Trap 后检查状态；不修改页权限 |
+| 函数入口处 info locals 显示无意义值 | 局部变量尚未初始化，改以参数和直接 CPU 状态字段作为依据，结合 finish 后结果判断 |
+| 客户机等待而宿主停在提示符 | 识别两套 GDB 的暂停关系，先让宿主继续，客户机命令才能完成 |
+| Guest GDB 未编入 Python | 由准备脚本从反汇编生成普通 GDB 命令，现场无需增加插件 |
+
+AI 在本轮实际辅助了环境检查、源码定位、断点脚本生成和错误诊断。遇到 E14、内核入口断点访问失败和 SPIE 读数差异后，依据实际错误与本机源码调整脚本，再重新运行；未将建议命令直接写成已完成记录。
+
+现场流程组织为11步：A启动；B加载并停在ecall；C附加并布置ecall断点；B单步；C完成异常交付；B运行到sret；C中断并布置sret断点；B单步；C完成返回；C解除宿主调试；B解除客户机调试。首轮成功进程PID为678422，后续两次新进程为678978和679101，均观察到相同的Guest PC、返回值和特权级变化。解除调试后，原exit程序继续输出 `waitpid 3 ok.`、`exit pass.`、全部用户退出和内存检查标记，重复验证的QEMU均正常退出0。
+
+---
+
 ## 五、测试与验证
 
 **（1）构建与评分命令。**
@@ -1507,21 +1529,7 @@ init: free pages before 31583, after 31581.
 init check memory pass.
 ```
 
-**（4）GDB 验证。** 分支任务按指导书要求使用双重 GDB：ucore 侧在 `user/libs/syscall.c` 的内联汇编处下断点，单步到 `ecall` 前；QEMU 侧在 `ecall` 处理完成后移除原断点，并在 `sret` 前再次停住，观察模拟器如何完成特权级切换与地址翻译。
-
-```bash
-# 终端 1：启动带调试桩的 QEMU
-cd code && make debug
-# 终端 2：ucore 侧
-make gdb
-(gdb) add-symbol-file obj/__user_exit.out
-(gdb) b user/libs/syscall.c:18
-(gdb) c
-(gdb) si            # 单步到 ecall
-# 终端 1 显示 Continuing 时按 Ctrl-C，为 QEMU 侧下断点后继续
-```
-
-该分支任务的完整调试记录见 4.1.5（模块一，由张晨旭负责）。本模块关注的是返回侧的观察点：`sret` 之后用户程序第一条指令的地址应等于 `tf->epc`，且此时 `sstatus.SPP` 已为 0；`kill` 生效则表现为同一次陷出路径上 `do_exit(-E_KILLED)` 被调用。
+**（4）GDB 验证。** 已完成的双重 GDB 调试过程、ecall/sret 寄存器与调用栈、QEMU 源码及 TCG 分析见 [4.7 节](#47-分支任务双重-gdb-调试系统调用及返回)。
 
 **（5）回归与未覆盖项。**
 

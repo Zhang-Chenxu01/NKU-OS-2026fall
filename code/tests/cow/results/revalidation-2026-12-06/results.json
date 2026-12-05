@@ -1,0 +1,160 @@
+[
+  {
+    "name": "cowtest",
+    "build": 0,
+    "rc": 0,
+    "passed": true,
+    "evidence": [
+      "COW partial fork rollback PASS",
+      "COW fault OOM and single-ref copy PASS",
+      "COW copyout cross-page OOM/hole PASS",
+      "COW invalid PTE and permissions PASS",
+      "COW readonly/eager-copy PASS",
+      "COW references/final release PASS free=31517",
+      "COW controlled stale-identity model PASS (not Linux CVE reproduction)",
+      "COW kernel checks PASS",
+      "COW physical phase=1 pid=3 pa=804ed000 pte=2013b5d3 ref=2",
+      "COW physical phase=2 pid=3 pa=805fa000 pte=2017e8d7 ref=1",
+      "COW physical phase=3 pid=2 pa=804ed000 pte=2013b5d3 ref=1",
+      "COW physical phase=4 pid=2 pa=804ef000 pte=2013bcd7 ref=1",
+      "COW physical phase=5 pid=4 pa=804ef000 pte=2013bdd3 ref=1",
+      "COW physical phase=6 pid=4 pa=805fb000 pte=2017ecd7 ref=1",
+      "COW physical phase=7 pid=6 pa=805f7000 pte=2017ddd3 ref=3",
+      "COW physical phase=8 pid=2 pa=804ef000 pte=2013bdd3 ref=1",
+      "COW physical checks PASS",
+      "COW physical phase=9 pid=2 pa=805f2000 pte=2017c8d7 ref=1",
+      "COW wait OOM retains zombie/retry PASS",
+      "COW physical phase=10 pid=2 pa=804ee000 pte=2013b8d7 ref=1",
+      "COW do_fork allocation failures PASS stages=4",
+      "COW physical phase=11 pid=2 pa=804ee000 pte=2013b8d7 ref=1",
+      "COW physical phase=12 pid=32 pa=804ee000 pte=2013b9d3 ref=2",
+      "COW user fault OOM preserves mapping PASS epc=800b9a",
+      "COW user lifecycle PASS"
+    ],
+    "traps": 5
+  },
+  {
+    "name": "cowexec",
+    "build": 0,
+    "rc": 0,
+    "passed": true,
+    "evidence": [
+      "COW partial fork rollback PASS",
+      "COW fault OOM and single-ref copy PASS",
+      "COW copyout cross-page OOM/hole PASS",
+      "COW invalid PTE and permissions PASS",
+      "COW readonly/eager-copy PASS",
+      "COW references/final release PASS free=31517",
+      "COW controlled stale-identity model PASS (not Linux CVE reproduction)",
+      "COW kernel checks PASS",
+      "COW exec child before pid=3",
+      "COW exec parent isolation PASS pid=2"
+    ],
+    "traps": 0
+  },
+  {
+    "name": "kernel-fatal",
+    "build": 0,
+    "rc": 124,
+    "passed": true,
+    "evidence": [
+      "expected S-mode panic; monitor stopped by timeout"
+    ]
+  },
+  {
+    "name": "exit",
+    "build": 0,
+    "rc": 0,
+    "passed": true,
+    "evidence": [],
+    "traps": 0
+  },
+  {
+    "name": "hello",
+    "build": 0,
+    "rc": 0,
+    "passed": true,
+    "evidence": [],
+    "traps": 0
+  },
+  {
+    "name": "forktest",
+    "build": 0,
+    "rc": 0,
+    "passed": true,
+    "evidence": [],
+    "traps": 0
+  },
+  {
+    "name": "forktree",
+    "build": 0,
+    "rc": 0,
+    "passed": true,
+    "evidence": [],
+    "traps": 0
+  },
+  {
+    "name": "waitkill",
+    "build": 0,
+    "rc": 0,
+    "passed": true,
+    "evidence": [],
+    "traps": 0
+  },
+  {
+    "name": "yield",
+    "build": 0,
+    "rc": 0,
+    "passed": true,
+    "evidence": [],
+    "traps": 0
+  },
+  {
+    "name": "pgdir",
+    "build": 0,
+    "rc": 0,
+    "passed": true,
+    "evidence": [],
+    "traps": 0
+  },
+  {
+    "name": "faultread",
+    "build": 0,
+    "rc": 0,
+    "passed": true,
+    "evidence": [],
+    "traps": 1
+  },
+  {
+    "name": "faultreadkernel",
+    "build": 0,
+    "rc": 0,
+    "passed": true,
+    "evidence": [],
+    "traps": 1
+  },
+  {
+    "name": "testbss",
+    "build": 0,
+    "rc": 0,
+    "passed": true,
+    "evidence": [],
+    "traps": 1
+  },
+  {
+    "name": "badarg",
+    "build": 0,
+    "rc": 0,
+    "passed": true,
+    "evidence": [],
+    "traps": 0
+  },
+  {
+    "name": "spin",
+    "build": 0,
+    "rc": 0,
+    "passed": true,
+    "evidence": [],
+    "traps": 0
+  }
+]
