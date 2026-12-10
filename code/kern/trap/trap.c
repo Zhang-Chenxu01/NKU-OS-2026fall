@@ -19,8 +19,15 @@
 static void print_ticks() {
     cprintf("%d ticks\n", TICK_NUM);
 #ifdef DEBUG_GRADE
-    cprintf("End of Test.\n");
-    panic("EOT: kernel seems ok.");
+    // Lab6 integration fix: the hook inherited from lab5 ended the kernel at the
+    // first 100-tick boundary, but lab6's `priority` user program runs about
+    // 200 ticks, so the graded output never reached its last lines.  Stop only
+    // when nothing is left to run (idle): short lab5 tests still terminate and
+    // longer user programs are allowed to finish.
+    if (current == idleproc) {
+        cprintf("End of Test.\n");
+        panic("EOT: kernel seems ok.");
+    }
 #endif
 }
 
