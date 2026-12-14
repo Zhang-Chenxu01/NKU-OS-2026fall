@@ -115,7 +115,7 @@ void interrupt_handler(struct trapframe *tf) {
             cprintf("User timer interrupt\n");
             break;
         case IRQ_S_TIMER:
-            //lab6 function1-2 YOUR CODE update interrupt_handler
+            //lab6 function1-2 2411326 update interrupt_handler
             // Lab6 integration: dispatch ticks through the scheduling class.
             clock_set_next_event();
             ticks++;

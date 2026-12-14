@@ -45,6 +45,10 @@ struct run_queue
     int max_time_slice;
     // For lab6 only
     skew_heap_entry_t *lab6_run_pool;
+    // 2411326: per-queue Stride clock and the outstanding running-process charge.
+    uint32_t lab6_stride_base;
+    bool lab6_stride_started;
+    struct proc_struct *lab6_stride_running;
 };
 
 void sched_init(void);

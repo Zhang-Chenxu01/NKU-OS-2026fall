@@ -409,7 +409,7 @@ static struct proc_struct *alloc_proc(void)
         proc->pgdir = boot_pgdir_pa;
         list_init(&(proc->list_link));
         list_init(&(proc->hash_link));
-        //lab6 function1-1 YOUR CODE update alloc_proc
+        //lab6 function1-1 2411326 update alloc_proc
         // Lab6 integration: initialized; retain the exercise marker.
         proc->rq = NULL;
         list_init(&(proc->run_link));

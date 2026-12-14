@@ -37,12 +37,12 @@ int kern_init(void) {
 
     vmm_init();   // Lab4 virtual memory structures
     sched_init(); // Must precede proc_init(), which wakes the first thread.
-    proc_init();  // Lab4 process table (exercise placeholder)
+    proc_init();  // Initialize idle/init processes after the scheduler is ready.
 
     clock_init();   // init clock interrupt
     intr_enable();  // enable irq interrupt
 
-    cpu_idle();   // Lab4 scheduler entry (exercise placeholder)
+    cpu_idle();   // Run the idle loop and schedule when need_resched is set.
 }
 
 void __attribute__((noinline))

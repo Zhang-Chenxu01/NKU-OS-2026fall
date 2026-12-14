@@ -6,15 +6,17 @@
 | --- | --- |
 | **实验名称** | Lab6：进程调度 |
 | **小组成员** | 2411326-张晨旭、2411566-罗晟皓、2413042-郭桦 |
-| **完成日期** | 2026-12-10 |
+| **初稿日期** | 2026-12-10 |
+| **最近功能联合验收** | 2026-12-13 |
+| **注释与报告收尾** | 2026-12-14（本次未重跑算法测试） |
 
 ### 小组分工
 
 | 成员 | 代码任务 | 报告任务 |
 | --- | --- | --- |
-| 2411326-张晨旭 | 模块一：公共调度框架（PCB 字段与 `alloc_proc`、时钟中断、`sched.[ch]`、系统调用）与最终集成 | 第 4.1 节 |
+| 2411326-张晨旭 | 模块一：公共调度框架与最终集成；后续负责 Stride 部分修复及文档收尾 | 第 4.1 节、4.3 修复补充及验证汇总 |
 | 2411566-罗晟皓 | 模块二：Round Robin 调度器（`default_sched.c`） | 第 4.2 节 |
-| 2413042-郭桦 | 模块三：Stride Scheduling 调度器（`default_sched_stride.c`） | 第 4.3 节 |
+| 2413042-郭桦 | 模块三：Stride Scheduling 原始实现（`default_sched_stride.c`） | 第 4.3 节原始实现与历史记录 |
 
 ## 一、实验目的
 
@@ -31,21 +33,20 @@
 
 | 成员 | AI 编程工具 | 底层模型 |
 | --- | --- | --- |
-| 2411326-张晨旭 | 待填写 | 待填写 |
-| 2411566-罗晟皓 | 待填写 | 待填写 |
-| 2413042-郭桦 | DeepSeek Harness（CLI） | deepseek-flash |
+| 2411326-张晨旭 | Codex | ChatGPT 6.1sol |
+| 2411566-罗晟皓 | OpenAI Codex	| gpt6-luna |
+| 2413042-郭桦 | DeepSeek Harness（CLI，原稿自述） | deepseek-V4.1 flash |
 
 ### 编译与运行环境
 
-| 项目 | 版本 / 配置 |
+| 项目 | 最近联合验收的版本 / 配置 |
 |---|---|
-| 运行环境 | WSL2 Ubuntu 26.04 LTS |
-| 交叉编译器 | riscv64-unknown-elf-gcc 14.2.0 |
-| 构建工具 | GNU Make 4.4.1、python3 |
-| 模拟器 | QEMU 10.2.1（`~/bin` 下的本地 shim 把 `-device loader,file=X` 改写为 `-kernel X`） |
-| 调试工具 | gdb 17.1、bc |
-
-本机工具链比课程仓库预期的旧环境新，直接编译和启动会遇到三个问题：QEMU ≥ 8 在 `csrw satp` 之后会按新页表重新翻译下一条取指；binutils 2.45 移除了 `sbadaddr` 这个旧 CSR 别名；GCC ≥ 12 不再默认启用 `zicsr` 与 `zifencei` 扩展。为此在本地做了 5 处兼容补丁：启动页表增加物理地址 `0x80000000` 的恒等映射、`sbadaddr` 替换为 `stval`、`get_pte()` 的非叶子表项去掉保留位 `U`、编译选项补充 `-march=rv64imafdc_zicsr_zifencei`、用户态编译改用 `-O0`。这些补丁以本地 commit 保存，不进入远端提交，远端代码保持课程要求的形式。
+| 运行环境 | WSL2，Ubuntu 24.04.5 LTS，Linux 6.6.87.2-microsoft-standard-WSL2 |
+| 交叉编译器 | SiFive GCC-Metal 10.2.0-2020.12.8，`riscv64-unknown-elf-gcc` |
+| 构建工具 | GNU Make 4.3、Python 3.12.3 |
+| 模拟器 | QEMU 4.1.1，`/opt/qemu-4.1.1/bin/qemu-system-riscv64` |
+| 调试工具 | SiFive GDB-Metal 10.1.0-2020.12.7、bc |
+| 构建入口 | `code/Makefile`，默认 `-O2`、相对 `obj/` 和 `bin/` |
 
 ## 三、实验整体逻辑分析
 
@@ -53,11 +54,11 @@
 
 本章节的逻辑主线是“先把调度点抽象出来，再替换策略”。Lab5 的 `schedule()` 直接在全局进程链表中扫描可运行进程，策略与机制混在一起；Lab6 把 `sched.c` 收敛为框架，把五个回调交给 `default_sched.c`（RR）与 `default_sched_stride.c`（Stride）。于是“谁该运行”成为可替换的模块，而时钟中断、唤醒、上下文切换与临界区保持不变。
 
-两种算法的差异体现了两类设计取舍。RR 用双向链表维护先来先服务顺序，所有进程平分 CPU，入队与出队都是 O(1)；Stride 用斜堆按虚拟时间 `stride` 选择最小者，进程份额正比于优先级，代价是 O(log n) 的插入与删除，以及必须正确处理 32 位计数器的回绕。
+两种算法的差异体现了两类设计取舍。RR 用双向链表维护先来先服务顺序，所有进程平分 CPU，入队与出队都是 O(1)；Stride 用斜堆按虚拟时间 `stride` 选择最小者，进程份额正比于优先级，代价是均摊 O(log n) 的插入与删除，以及必须正确处理 32 位计数器的回绕。
 
 ### 3.2 功能的逐步实现
 
-1. **框架准备**：PCB 增加调度字段并在 `alloc_proc()` 中初始化；时钟中断把节拍交给 `sched_class_proc_tick()`；`sched.c` 实现五个内部转发函数、`wakeup_proc()`、`schedule()` 与 `sched_init()`；新增 `sys_gettime` 与 `sys_lab6_set_priority`，并接入 `priority` 等用户程序。
+1. **框架准备**：PCB 增加调度字段并在 `alloc_proc()` 中初始化；时钟中断把节拍交给 `sched_class_proc_tick()`；`sched.c` 提供入队、出队、选择及 tick 四个转发接口、`wakeup_proc()`、`schedule()` 与 `sched_init()`；新增 `sys_gettime` 与 `sys_lab6_set_priority`，并接入 `priority` 等用户程序。
 2. **Round Robin**：实现 `RR_init/enqueue/dequeue/pick_next/proc_tick` 与 `RR_scheduler`，验证轮转与时钟抢占。
 3. **Stride Scheduling**：实现比较器、五个回调与 `stride_scheduler`，处理斜堆、优先级与整数回绕。
 4. **评测与回归**：`make grade` 覆盖两个调度类的自测与 `priority` 输出，`make grade-lab5` 回归 Lab5 的 13 个用户程序。
@@ -83,21 +84,39 @@
 
 `alloc_proc()` 先用 `memset` 把整块 PCB 清零，再逐项显式初始化。清零只能保证“看起来干净”，不能替代显式初始化：调度器依据 `rq` 判断进程是否已在队列中，依据 `run_link` 的链接状态执行 `list_add_before` 与 `list_del_init`，依据 `lab6_run_pool` 的父子指针执行斜堆合并与删除。若链表节点或斜堆节点残留未定义内容，第一次入队或出队就会破坏结构。因此这里显式调用 `list_init(&proc->run_link)` 与 `skew_heap_init(&proc->lab6_run_pool)`，并把 `rq` 置空、时间片与 stride 置 0、优先级置 1。
 
-优先级默认取 1 而不是 0：Stride 的步长为 `BIG_STRIDE / priority`，0 会除零；公共接口 `lab6_set_priority()` 也把 0 归一化为 1，二者保持同一语义。新进程的 `time_slice` 初值为 0，由调度类的 `enqueue()` 在首次入队时补足为 `max_time_slice`，使“时间片分配”只发生在入队一处，避免创建与入队两处各写一份而出现不一致。
+优先级默认取 1，公共接口 `lab6_set_priority()` 将输入 0 归一化为 1。修复后的 Stride 还会把调度有效权重限制在 `[1, BIG_STRIDE]`，再计算步长，避免除零及零步长；普通优先级 1～6 保持原计算规则。新进程的 `time_slice` 初值为 0，由调度类的 `enqueue()` 在首次入队时补足为 `max_time_slice`，使“时间片分配”只发生在入队一处，避免创建与入队两处各写一份而出现不一致。
 
 #### 4.1.2 时钟中断与调度节拍
 
 时钟中断是抢占式调度的驱动源。`kern/trap/trap.c` 的 `IRQ_S_TIMER` 分支完成三件事：调用 `clock_set_next_event()` 设置下一次时钟事件，`ticks++` 累计节拍，并在 `current != NULL` 时调用 `sched_class_proc_tick(current)` 把本拍交给当前调度类；每累计 `TICK_NUM`（100）个节拍打印一次 `100 ticks`。
 
-这样改造的目的是把“节拍如何影响进程”从公共中断代码中移出去：RR 在 `proc_tick` 中递减时间片，Stride 同样递减时间片，将来引入其他调度类也可以有自己的解释；中断处理只负责把拍子送过去。Lab5 版本中用于演示的 300 tick 强制关机逻辑已随 Lab6 移除，内核的结束由评测脚本或 panic 控制。
+这样改造的目的是把“节拍如何影响进程”从公共中断代码中移出去：RR 在 `proc_tick` 中递减时间片，Stride 同样递减时间片，将来引入其他调度类也可以有自己的解释；中断处理只负责把拍子送过去。Lab5 版本中用于演示的 300 tick 强制关机逻辑已随 Lab6 移除；普通负载完成后进入 idle，评分配置可触发 EOT 钩子进入 monitor，宿主脚本负责终止客户机。
 
 评测构建（`-DDEBUG_GRADE`）继承了一个 `End of Test.` 加 `panic("EOT")` 的结束钩子。它在 Lab5 的短用例里正好能在第 100 tick 收尾，但 Lab6 的 `priority` 用户程序需要约 200 tick，会把判分所需的后半段输出截断。集成时把该钩子改为“仅当 `current == idleproc` 时才结束”，既保留短用例的收尾能力，也让长用户程序能够跑完，`make grade` 因此由 30/60 变为 60/60（见第 5.2 节）。
 
 #### 4.1.3 调度类、运行队列与初始化流程
 
-调度框架由 `kern/schedule/sched.h`、`sched.c` 与 `default_sched.h` 构成。`struct sched_class` 定义 `name` 与五个函数指针（`init`、`enqueue`、`dequeue`、`pick_next`、`proc_tick`）；`struct run_queue` 定义 `run_list`、`proc_num`、`max_time_slice` 以及供 Stride 使用的 `lab6_run_pool`；`MAX_TIME_SLICE` 取 5。
+调度框架由 `kern/schedule/sched.h`、`sched.c` 与 `default_sched.h` 构成。`struct sched_class` 定义 `name` 与五个函数指针（`init`、`enqueue`、`dequeue`、`pick_next`、`proc_tick`）；`struct run_queue` 定义 `run_list`、`proc_num`、`max_time_slice` 以及供 Stride 使用的 `lab6_run_pool`；`MAX_TIME_SLICE` 取 5。S01/S02 修复后，队列还保存如下状态：
 
-`sched.c` 维护一个静态的 `sched_class` 指针和一个全局 `run_queue`，并把框架职责收敛为四个内部函数：`sched_class_enqueue`（跳过 `idleproc`）、`sched_class_dequeue`、`sched_class_pick_next`、`sched_class_proc_tick`（对 `idleproc` 直接置 `need_resched`）。`sched_init()` 的流程是：绑定 `sched_class = &default_sched_class`，设置 `rq->max_time_slice = MAX_TIME_SLICE`，调用 `sched_class->init(rq)`，最后打印 `sched class: <name>`，便于从串口确认实际生效的调度类。
+| 新增字段 | 初值 | 用途 |
+|---|---|---|
+| `lab6_stride_base` | 0 | 最近一次选中进程收费前的最小虚拟时间，为新建、唤醒提供基准 |
+| `lab6_stride_started` | 0 | 标识是否已进行过非空选择，区分有界初始键与运行期加入 |
+| `lab6_stride_running` | `NULL` | 标识最近选中且尚未正常重入的进程，保留其已支付步长 |
+
+这三个字段由 `stride_init()` 独立初始化，在 RV64 下使每个 `run_queue` 增加 16 字节；PCB 和用户态 ABI 未变。Lab5 的本项目基线从全局 `proc_list` 选择进程；Lab6 的独立运行队列用链表支持 RR、用斜堆支持 Stride，框架按调度类调用对应结构。
+
+| 调度类接口 | 作用及调用时机 |
+|---|---|
+| `init` | `sched_init()` 绑定类后、首次进程入队前初始化队列 |
+| `enqueue` | `wakeup_proc()` 唤醒非 current 进程，或 `schedule()` 重新加入仍可运行的 current |
+| `pick_next` | `schedule()` 完成必要入队后选候选；空队列返回 `NULL` |
+| `dequeue` | `schedule()` 选中候选后立即将其移出等待队列 |
+| `proc_tick` | 定时器经包装器对普通 current 更新片和调度标记，idle 由包装器特判 |
+
+函数指针把策略放入调度类；公共代码可以复用中断保护、状态转换和上下文切换，不必为每种算法复制整个调度流程。
+
+`sched.c` 维护一个静态的 `sched_class` 指针和一个全局 `run_queue`，并提供四个调度类包装接口：`sched_class_enqueue`（跳过 `idleproc`）、`sched_class_dequeue`、`sched_class_pick_next`、`sched_class_proc_tick`（对 `idleproc` 直接置 `need_resched`）。`sched_init()` 的流程是：绑定 `sched_class = &default_sched_class`，设置 `rq->max_time_slice = MAX_TIME_SLICE`，调用 `sched_class->init(rq)`，最后打印 `sched class: <name>`，便于从串口确认实际生效的调度类。
 
 `kern/init/init.c` 的初始化顺序是 `pmm_init()` → `vmm_init()` → `sched_init()` → `proc_init()`。`sched_init()` 必须早于 `proc_init()`，因为 `proc_init()` 会创建 `idleproc` 与 `initproc`，并通过 `wakeup_proc()` 把 `initproc` 放入运行队列，此时运行队列与调度类必须已经就绪。
 
@@ -105,9 +124,54 @@
 
 `wakeup_proc()` 负责把进程变为可运行：断言进程不是僵尸态，在关中断的临界区内把 `state` 置为 `PROC_RUNNABLE`、清 `wait_state`；若进程不是 `current`，立即通过 `sched_class_enqueue()` 入队。`current` 自己不入队，因为正在运行的进程不属于等待队列。
 
-`schedule()` 是唯一的调度点：关中断后清 `current->need_resched`；若当前进程仍为 `PROC_RUNNABLE`，先把它重新入队；然后 `pick_next()` 选出下一个进程，`dequeue()` 把它移出队列；若队列为空则回退到 `idleproc`；`next->runs++` 之后，仅当 `next != current` 时调用 `proc_run(next)` 完成上下文切换。入队、选择、摘除与切换全部位于同一个临界区内，避免中途被时钟中断插入，导致同一进程被重复选中。
+`schedule()` 是统一的调度执行入口：关中断后清 `current->need_resched`；若当前进程仍为 `PROC_RUNNABLE`，先把它重新入队；然后 `pick_next()` 选出下一个进程，`dequeue()` 把它移出队列；若队列为空则回退到 `idleproc`；`next->runs++` 之后，仅当 `next != current` 时调用 `proc_run(next)` 完成上下文切换。入队、选择、摘除与切换全部位于同一个临界区内，避免中途被时钟中断插入，导致同一进程被重复选中。
 
 调度类的切换只发生在 `sched_init()`：默认绑定 `default_sched_class`（RR）；要改用 Stride，只需把这一处绑定换成 `stride_sched_class`，`schedule()`、`wakeup_proc()` 与时钟节拍路径都不需要改动。这是 Lab6 把算法与框架分离的主要收益。
+
+
+**调度调用流程。** 时钟中断更新标记，用户态陷入在返回前检查标记；内核态陷入返回后，沿显式等待、退出或 idle 循环到达调度点。
+
+```mermaid
+flowchart TD
+    T[IRQ_S_TIMER 进入 trap] --> H[interrupt_handler: 重装 timer、ticks 加一]
+    H --> C{current 有效?}
+    C -->|否| OUT[完成 trap 分派并返回]
+    C -->|是| W[sched_class_proc_tick]
+    W --> ID{current 为 idle?}
+    ID -->|是| FLAG[need_resched 置 1]
+    ID -->|否| PT[调度类 proc_tick: 正时间片减一]
+    PT --> ZERO{时间片为 0?}
+    ZERO -->|是| FLAG
+    ZERO -->|否，保留原标记| RET[trap_dispatch 结束，恢复原 tf]
+    FLAG --> RET
+    Y[用户 yield 系统调用] --> YF[do_yield 设置 need_resched]
+    YF --> RET
+    RET --> USER{陷入前为用户态?}
+    USER -->|是| EXIT{PF_EXITING 已设置?}
+    EXIT -->|是| DX[do_exit 标记僵尸并显式调度]
+    EXIT -->|否| NEED{need_resched 已设置?}
+    NEED -->|否| OUT
+    NEED -->|是| S[schedule: 关中断、清 need_resched]
+    USER -->|否| K[返回内核；后续到达显式调度点]
+    K --> KS[do_wait、do_exit 或 cpu_idle 检查标记]
+    KS --> S
+    DX --> S
+    S --> RUN{current 可运行且非 idle?}
+    RUN -->|是| ENQ[调度类 enqueue]
+    RUN -->|否| PICK[调度类 pick_next]
+    ENQ --> PICK
+    PICK --> HAS{有候选?}
+    HAS -->|是| DEQ[立即调用调度类 dequeue]
+    HAS -->|否| FALL[回退 idleproc]
+    DEQ --> COUNT[next.runs 加一]
+    FALL --> COUNT
+    COUNT --> DIFF{next 不同于 current?}
+    DIFF -->|是| PR[proc_run: 更新 current、satp、TLB，switch_to]
+    DIFF -->|否| BACK[返回该调度上下文时恢复中断状态]
+    PR --> BACK
+```
+
+`wakeup_proc()` 在自己的临界区内完成状态转换及入队，等待后续调度选择；它不直接调用 `proc_run()`。RR 的 `enqueue/pick_next` 对应尾插/取头；Stride 对应虚拟时间对齐、斜堆插入及选中收费。选中进程先出队，再进入上下文切换。内核态 tick 不会在任意内核指令位置直接触发抢占。
 
 #### 4.1.5 Spec 与 Prompt
 
@@ -121,8 +185,6 @@
 完整提示词见[功能模块一：调度器框架准备](prompt.md#module-1-framework)。
 
 #### 4.1.6 实现迭代与验证过程
-
-实现按“PCB 字段 → 时钟中断 → 调度框架 → 系统调用”的顺序推进，每一步都以能编译、能启动、串口输出符合预期为准：
 
 | 步骤 | 检查点 | 结果 |
 |---|---|---|
@@ -340,41 +402,53 @@ return delta > 0 ? 1 : (delta == 0 ? 0 : -1);
 
 ### 5.2 Round Robin 与 Stride 自动评测
 
-官方 `make grade` 会注入 `tools/test_lab6.c`，在 `sched_init()` 末尾依次执行 RR 与 Stride 的自测，并运行 `priority` 用户程序核对串口输出。结果如下：
+在独立评测副本执行 `timeout 120s make grade`，make 退出 0。新评分副本为 `/tmp/lab6_grade.tBJ9NL`，关键输出：
 
 ```text
-  -check result:      -RR Scheduler:      OK
-  -Stride Scheduler:  OK
-  -check output:      OK
+Grading copy: /tmp/lab6_grade.tBJ9NL
+lab6 injection complete
+priority:                (4.1s)
+  -check result:                               -RR Scheduler:                             OK
+  -Stride Scheduler:                         OK
+OK
+  -check output:                             OK
 Total Score: 60/60
 ```
 
-分值构成为：RR 自测 10 分、Stride 自测 10 分、`priority` 输出 30 分、启动检查 10 分。首次运行时只有 30/60：两个自测都通过，但 `priority` 输出段缺少 `all user-mode processes have quit.` 与 `init check memory pass.`。定位到 `trap.c` 的 `DEBUG_GRADE` 钩子在第 100 tick 无条件 `panic("EOT")`，而 `priority` 需要约 200 tick。把钩子改为仅当 `current == idleproc` 时触发后，复测 60/60。
+原版脚本在 `sched_init()` 后注入两类 mock，仍默认用 RR 运行 `priority`。分值为 RR10、Stride10、用户输出30、启动10；它不校验 Stride 长期比例、动态窗口或大优先级，因此另做真正的 Stride 运行与 S01/S02 专项。
+
+联合验收首次在沙箱内因 QEMU 无法创建 GDB socket 失败，客户机未启动；获准后以上述原逻辑重跑成功。程序完成后的 `EOT: kernel seems ok.` 为 DEBUG_GRADE 预期终止钩子。日志见验收证据目录的 `grade-lab6.log` 及评分副本 `.priority.log`。
+
+S01/S02 独立专项在宿主和 RV64 均通过：原 A/B/C 序列不再形成环；跨 UINT32_MAX、半圈边界、1001 次选择后的唤醒、30000 次动态操作（161 次 base 回绕）、1～6 长期比例及极端参数的正步长均得到验证。原版工具与断言未修改。
+
 
 ### 5.3 用户程序与优先级测试
 
-`priority` 程序创建 5 个子进程，优先级依次为 1..5（父进程为 6），各进程忙等并统计完成量。默认 RR 下各子进程获得的 CPU 大致均等；把调度类切换到 Stride 后，实测如下：
+下表为联合验收记录，按子进程 pid3～7（普通比例用例权重1～5）排列：
 
-| 子进程 pid | 3 | 4 | 5 | 6 | 7 |
-|---|---|---|---|---|---|
-| 优先级 | 1 | 2 | 3 | 4 | 5 |
-| `acc`（2 s 窗口） | 352000 | 516000 | 708000 | 872000 | 1036000 |
-| 被选中次数（8 s 窗口） | 13 | 23 | 33 | 43 | 53 |
+| 算法/窗口 | pid3 | pid4 | pid5 | pid6 | pid7 | sched result |
+|---|---|---|---|---|---|---|
+| RR，原2秒 | 912000 | 924000 | 956000 | 956000 | 944000 | 1 1 1 1 1 |
+| RR，诊断8秒 | 3820000 | 3856000 | 3836000 | 3856000 | 3828000 | 1 1 1 1 1 |
+| Stride，原2秒 | 488000 | 716000 | 968000 | 1204000 | 1436000 | 1 1 2 2 3 |
+| Stride，诊断8秒 | 1428000 | 2640000 | 3852000 | 5048000 | 6240000 | 1 2 3 4 4 |
+| Stride，全部权重3，8秒 | 3808000 | 3812000 | 3788000 | 3784000 | 3828000 | 1 1 1 1 1 |
 
-`acc` 与指导书样例（316000/460000/620000/788000/944000）同量级、同趋势，`sched result: 1 1 2 2 3`。被选中次数严格满足 `10 × priority + 3`：斜率正比于优先级，常数项来自启动阶段所有 stride 相等的初始配额。窗口越长，比例越接近 `1:2:3:4:5`，与 Stride 的可控性一致。
+普通 Stride 8秒归一约 `1:1.85:2.70:3.53:4.37`；同权最大/最小约1.012。原程序按启动以来墙钟时间结束，初始默认优先级收费、50ms时间片及启动时序影响短窗，不能要求严格等比。
+
+联合只读探针还验证父优先级3、两子进程分别设UINT32_MAX和0时状态独立；父之后依次提交0、1、BIG、BIG+1、UINT32_MAX，得到存储值`1/1/BIG/BIG+1/UINT32_MAX`，对应pass为`M/M/1/1/1`。逐次gettime单调，wait退出码正确，运行者不驻留等待队列。回收后记录`queue=0 schedule_checks=25 tick_checks=79`，验证idle回退及实际队列/tick协作。
 
 ### 5.4 Lab5 历史功能回归
 
-`make grade-lab5` 在 Lab6 代码上重跑 Lab5 的 13 个用户程序（`badsegment`、`divzero`、`softint`、`faultread`、`faultreadkernel`、`hello`、`testbss`、`pgdir`、`yield`、`badarg`、`exit`、`spin`、`forktest`），全部通过，`Total Score: 130/130`，说明默认 RR 路径与 Lab5 的进程管理功能没有被破坏。
+```bash
+timeout=6 timeout 180s make grade-lab5
+```
 
-每个用例在默认配置下会等满 90 s 的 `ulimit` 上限才结束，13 个用例合计约 20 分钟。该上限来自评分脚本的 `default_timeout`，可以直接用环境变量覆盖：`timeout=6 make grade GRADE_TMP=/tmp/lab5_grade GRADE_INJECT=tools/inject.py GRADE_SCRIPT=tools/grade.sh`。实测单例 6 s 仍为 130/130，总耗时约 100 s。
+`/tmp/lab5_grade.fkcgjb` 的13个原用例（badsegment、divzero、softint、faultread、faultreadkernel、hello、testbss、pgdir、yield、badarg、exit、spin、forktest）均为 `check result OK`、`check output OK`，总分 **130/130**，make退出0。记录位于最终验收目录`grade-lab5.log`。创建/退出、wait、用户异常、页表查看和原系统调用通过对应判据。
 
-### 5.5 未通过及未执行项目
+`timeout=6`是原脚本读取的环境参数，仅调整QEMU的`ulimit -t`，保留评分逻辑和断言；每项约6.9～7.0秒。本轮没有完整运行默认90秒×13配置。脚本先构建、后追加DEBUG_GRADE选项，trap对象可能不重编，因而等待资源时限；未为此改Makefile或脚本。
 
-- 远端团队分支目前只包含框架与 RR，本地的 Stride 实现与 EOT 修复尚未推送合并；直接从远端评测会因缺少 `stride_sched_class` 而链接失败。
-- Stride 的回绕比较由单元测试与推导共同保证，尚未构造“stride 恰好跨过 `0xFFFFFFFF`”的内核级用例；该场景需要手工改写 mock 进程的 stride。
-- 本地 5 处 QEMU / GCC 兼容补丁只在本机生效，不进入远端提交；在课程环境或干净克隆上评测前，不能把这 5 处改动带上。
-- Lab5 回归在 EOT 修复之前执行，但该修复只收紧了结束条件的触发时机，不改变 Lab5 各用例的输出。
+原稿4.2.5及旧5.4中的130/130属于成员先期记录，所述GDB适配与具体日期待原记录者核对。以上2026-12-13结果是修复后重新执行的独立证据。`init check memory pass`包含进程树/计数检查，但物理页差只打印，不能据此证明长期无泄漏；当前分支也不据历史另一阶段的COW文档申报COW验收。
 
 ## 六、实验总结与收获
 
