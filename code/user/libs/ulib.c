@@ -2,6 +2,7 @@
 #include <syscall.h>
 #include <stdio.h>
 #include <ulib.h>
+#include <string.h>
 
 void
 exit(int error_code) {
@@ -61,3 +62,23 @@ lab6_setpriority(uint32_t priority) {
     sys_lab6_set_priority(priority);
 }
 
+void
+sleep(unsigned int ms) {
+    sys_sleep((int64_t)ms);
+}
+
+void
+lab6_setjob(uint32_t units, uint32_t burst_ms,
+            uint32_t arrival, uint32_t deadline) {
+    sys_lab6_set_job(units, burst_ms, arrival, deadline);
+}
+
+int
+lab6_schedid(void) {
+    return sys_lab6_sched_id();
+}
+
+void
+lab6_printline(const char *s) {
+    sys_lab6_print(s, strlen(s));
+}

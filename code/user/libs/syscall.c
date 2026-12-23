@@ -77,3 +77,23 @@ sys_lab6_set_priority(uint64_t priority) {
     syscall(SYS_lab6_set_priority, priority, 0, 0, 0, 0);
 }
 
+int
+sys_sleep(int64_t ms) {
+    return syscall(SYS_sleep, (uint64_t)ms, 0, 0, 0, 0);
+}
+
+void
+sys_lab6_set_job(uint64_t units, uint64_t burst_ms,
+                 uint64_t arrival, uint64_t deadline) {
+    syscall(SYS_lab6_set_job, units, burst_ms, arrival, deadline, 0);
+}
+
+int
+sys_lab6_sched_id(void) {
+    return syscall(SYS_lab6_sched_id, 0, 0, 0, 0, 0);
+}
+
+void
+sys_lab6_print(const char *s, size_t len) {
+    syscall(SYS_lab6_print, (uintptr_t)s, len, 0, 0, 0);
+}

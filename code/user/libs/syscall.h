@@ -12,6 +12,10 @@ int sys_putc(int64_t c);
 int sys_pgdir(void);
 int sys_gettime(void);
 void sys_lab6_set_priority(uint64_t priority);
+int sys_sleep(int64_t ms);
+void sys_lab6_set_job(uint64_t units, uint64_t burst_ms,
+                      uint64_t arrival, uint64_t deadline);
+int sys_lab6_sched_id(void);
+void sys_lab6_print(const char *s, size_t len);
 
 #endif /* !__USER_LIBS_SYSCALL_H__ */
-

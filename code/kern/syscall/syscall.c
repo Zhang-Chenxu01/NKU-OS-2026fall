@@ -8,6 +8,10 @@
 #include <error.h>
 #include <vmm.h>
 #include <clock.h>
+#include <sync.h>
+#include <sched.h>
+#include <challenge_sched.h>
+#include <string.h>
 
 //lab5 function1 2411326
 static bool syscall_user_access(uintptr_t addr, size_t len, bool write)
@@ -93,6 +97,63 @@ static int sys_lab6_set_priority(uint64_t arg[])
     return 0;
 }
 
+static int sys_lab6_set_job(uint64_t arg[])
+{
+    current->lab6_burst_units = (uint32_t)arg[0];
+    current->lab6_burst = (uint32_t)arg[1];
+    current->lab6_remaining = (uint32_t)arg[1];
+    current->lab6_arrival = (uint32_t)arg[2];
+    current->lab6_deadline = (uint32_t)arg[3];
+    current->lab6_level = 0;
+    return 0;
+}
+
+static int sys_lab6_sched_id(uint64_t arg[])
+{
+    (void)arg;
+    return lab6_sched_id();
+}
+
+/* Print one complete line with interrupts disabled, so a timer tick (or a
+ * concurrently scheduled process) cannot split a measurement row. */
+static int sys_lab6_print(uint64_t arg[])
+{
+    const char *s = (const char *)(uintptr_t)arg[0];
+    size_t len = (size_t)arg[1];
+    if (len == 0 || len > 255 ||
+        !syscall_user_access((uintptr_t)s, len, 0)) {
+        return -E_INVAL;
+    }
+    char buf[256];
+    memcpy(buf, s, len);
+    buf[len] = '\0';
+    bool intr_flag;
+    local_intr_save(intr_flag);
+    cprintf("%s", buf);
+    local_intr_restore(intr_flag);
+    return 0;
+}
+
+static int sys_sleep(uint64_t arg[])
+{
+    uint32_t ms = (uint32_t)arg[0];
+    if (ms == 0) {
+        return 0;
+    }
+    bool intr_flag;
+    local_intr_save(intr_flag);
+    if (current->state == PROC_RUNNABLE) {
+        current->state = PROC_SLEEPING;
+        current->wait_state = WT_SLEEP;
+        current->sleep_until = (uint32_t)(ticks * 10) + ms;
+        local_intr_restore(intr_flag);
+        schedule();
+        return 0;
+    }
+    local_intr_restore(intr_flag);
+    return 0;
+}
+
 static int (*const syscalls[])(uint64_t arg[]) = {
     [SYS_exit]              sys_exit,
     [SYS_fork]              sys_fork,
@@ -105,6 +166,10 @@ static int (*const syscalls[])(uint64_t arg[]) = {
     [SYS_pgdir]             sys_pgdir,
     [SYS_gettime]           sys_gettime,
     [SYS_lab6_set_priority]  sys_lab6_set_priority,
+    [SYS_sleep]             sys_sleep,
+    [SYS_lab6_sched_id]     sys_lab6_sched_id,
+    [SYS_lab6_set_job]      sys_lab6_set_job,
+    [SYS_lab6_print]        sys_lab6_print,
 };
 
 #define NUM_SYSCALLS        ((sizeof(syscalls)) / (sizeof(syscalls[0])))

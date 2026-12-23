@@ -5,10 +5,21 @@
 #include <assert.h>
 #include <stdio.h>
 #include <default_sched.h>
+#include <challenge_sched.h>
+#include <clock.h>
+
+#ifndef LAB6_SCHED
+#define LAB6_SCHED 0
+#endif
 
 static struct sched_class *sched_class;
 static struct run_queue __rq;
 static struct run_queue *rq = &__rq;
+
+int
+lab6_sched_id(void) {
+    return LAB6_SCHED;
+}
 
 static inline void
 sched_class_enqueue(struct proc_struct *proc) {
@@ -31,6 +42,17 @@ sched_class_pick_next(void) {
 
 void
 sched_class_proc_tick(struct proc_struct *proc) {
+    /* Challenge 1: wake processes whose sleep() deadline has passed. */
+    list_entry_t *le = list_next(&proc_list);
+    while (le != &proc_list) {
+        struct proc_struct *p = le2proc(le, list_link);
+        le = list_next(le);
+        if (p->state == PROC_SLEEPING && p->wait_state == WT_SLEEP &&
+            (int64_t)ticks * 10 >= (int64_t)p->sleep_until) {
+            wakeup_proc(p);
+        }
+    }
+
     if (proc != idleproc) {
         sched_class->proc_tick(rq, proc);
     } else {
@@ -40,7 +62,23 @@ sched_class_proc_tick(struct proc_struct *proc) {
 
 void
 sched_init(void) {
+#if LAB6_SCHED == 1
+    sched_class = &stride_sched_class;
+#elif LAB6_SCHED == 2
+    sched_class = &sjf_sched_class;
+#elif LAB6_SCHED == 3
+    sched_class = &srtf_sched_class;
+#elif LAB6_SCHED == 4
+    sched_class = &hrrn_sched_class;
+#elif LAB6_SCHED == 5
+    sched_class = &edf_sched_class;
+#elif LAB6_SCHED == 6
+    sched_class = &mlfq_sched_class;
+#elif LAB6_SCHED == 7
+    sched_class = &mlq_sched_class;
+#else
     sched_class = &default_sched_class;
+#endif
     rq->max_time_slice = MAX_TIME_SLICE;
     sched_class->init(rq);
     cprintf("sched class: %s\n", sched_class->name);
@@ -100,5 +138,4 @@ void schedule(void)
     }
     local_intr_restore(intr_flag);
 }
-
 

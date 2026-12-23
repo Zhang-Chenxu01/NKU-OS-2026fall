@@ -22,10 +22,13 @@
 #define SYS_pgdir           31
 /* only for lab6 */
 #define SYS_lab6_set_priority 255
+/* challenge 1 */
+#define SYS_lab6_sched_id    252
+#define SYS_lab6_set_job     253
+#define SYS_lab6_print       254
 
 /* SYS_fork flags */
 #define CLONE_VM            0x00000100  // set if VM shared between processes
 #define CLONE_THREAD        0x00000200  // thread group
 
 #endif /* !__LIBS_UNISTD_H__ */
-

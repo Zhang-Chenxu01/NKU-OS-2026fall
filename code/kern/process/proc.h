@@ -60,6 +60,7 @@ struct proc_struct
     list_entry_t hash_link;       // Process hash list
     int exit_code;
     uint32_t wait_state;
+    uint32_t sleep_until;         // wakeup time in ms (challenge 1)
     struct proc_struct *cptr, *yptr, *optr;
     struct run_queue *rq;
     list_entry_t run_link;
@@ -67,12 +68,20 @@ struct proc_struct
     skew_heap_entry_t lab6_run_pool;
     uint32_t lab6_stride;
     uint32_t lab6_priority;
+    // Challenge 1 job information (declared by the user program).
+    uint32_t lab6_burst_units;  // declared loop work units
+    uint32_t lab6_burst;        // declared work in ms
+    uint32_t lab6_remaining;    // remaining CPU work in ms
+    uint32_t lab6_arrival;      // arrival time in ms
+    uint32_t lab6_deadline;     // EDF deadline in ms
+    int lab6_level;             // MLFQ / MLQ level
 };
 
 #define PF_EXITING 0x00000001 // getting shutdown
 
 #define WT_CHILD (0x00000001 | WT_INTERRUPTED)
 #define WT_INTERRUPTED 0x80000000 // the wait state could be interrupted
+#define WT_SLEEP 0x00000004       // sleeping until sleep_until (challenge 1)
 
 #define le2proc(le, member) \
     to_struct((le), struct proc_struct, member)

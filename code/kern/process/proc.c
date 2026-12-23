@@ -1,4 +1,4 @@
-#include <proc.h>
+﻿#include <proc.h>
 #include <kmalloc.h>
 #include <string.h>
 #include <sync.h>
@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <assert.h>
 #include <unistd.h>
+#include <clock.h>
 
 /* ------------- process/thread mechanism design&implementation -------------
 (an simplified Linux process/thread mechanism )
@@ -417,6 +418,15 @@ static struct proc_struct *alloc_proc(void)
         skew_heap_init(&(proc->lab6_run_pool));
         proc->lab6_stride = 0;
         proc->lab6_priority = 1;
+        // Challenge 1: job description is empty until a user program or the
+        // parent sets it through the new interface.
+        proc->lab6_burst_units = 0;
+        proc->lab6_burst = 0;
+        proc->lab6_remaining = 0;
+        proc->lab6_arrival = 0;
+        proc->lab6_deadline = 0;
+        proc->lab6_level = 0;
+        proc->sleep_until = 0;
     }
     return proc;
 }
@@ -495,6 +505,16 @@ int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
     }
     proc->parent = current;
 
+    // Challenge 1: a child inherits the job description the parent prepared
+    // for it. The parent sets its own fields with SYS_lab6_set_job before
+    // each fork, so the declared burst is known before the child is enqueued.
+    proc->lab6_burst_units = current->lab6_burst_units;
+    proc->lab6_burst = current->lab6_burst;
+    proc->lab6_remaining = current->lab6_burst;
+    proc->lab6_arrival = current->lab6_arrival;
+    proc->lab6_deadline = current->lab6_deadline;
+    proc->lab6_level = 0;
+
     if ((ret = setup_kstack(proc)) != 0)
     {
         goto bad_proc;
@@ -523,7 +543,16 @@ int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
     proc->pid = get_pid();
     hash_proc(proc);
     set_links(proc);
-    wakeup_proc(proc);
+    // Challenge 1: a job with a future arrival time stays asleep until it is
+    // released by the timer (W2), so the arrival pattern does not depend on
+    // whether the scheduler can preempt the parent.
+    if (proc->lab6_arrival > (uint32_t)(ticks * 10)) {
+        proc->state = PROC_SLEEPING;
+        proc->wait_state = WT_SLEEP;
+        proc->sleep_until = proc->lab6_arrival;
+    } else {
+        wakeup_proc(proc);
+    }
     ret = proc->pid;
     local_intr_restore(intr_flag);
     return ret;

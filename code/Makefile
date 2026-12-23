@@ -34,6 +34,9 @@ CFLAGS  := -mcmodel=medany -O2 -std=gnu99 -Wno-unused
 CFLAGS	+= -fno-builtin -Wall -nostdinc $(DEFS)
 CFLAGS	+= -fno-stack-protector -ffunction-sections -fdata-sections
 CFLAGS	+= -g
+ifdef LAB6_SCHED
+CFLAGS	+= -DLAB6_SCHED=$(LAB6_SCHED)
+endif
 CTYPE	:= c S
 
 LD      := $(GCCPREFIX)ld

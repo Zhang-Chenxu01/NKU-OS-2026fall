@@ -8,6 +8,9 @@
 
 #define MAX_TIME_SLICE 5
 
+/* Challenge 1: MLFQ / MLQ use this many priority levels. */
+#define LAB6_SCHED_LEVELS 3
+
 struct proc_struct;
 
 struct run_queue;
@@ -49,6 +52,8 @@ struct run_queue
     uint32_t lab6_stride_base;
     bool lab6_stride_started;
     struct proc_struct *lab6_stride_running;
+    // Challenge 1: per-level queues for MLFQ / MLQ.
+    list_entry_t lab6_level_list[LAB6_SCHED_LEVELS];
 };
 
 void sched_init(void);
