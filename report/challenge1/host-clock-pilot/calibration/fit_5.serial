@@ -1,0 +1,59 @@
+
+OpenSBI v0.4 (Jul  2 2019 11:53:53)
+   ____                    _____ ____ _____
+  / __ \                  / ____|  _ \_   _|
+ | |  | |_ __   ___ _ __ | (___ | |_) || |
+ | |  | | '_ \ / _ \ '_ \ \___ \|  _ < | |
+ | |__| | |_) |  __/ | | |____) | |_) || |_
+  \____/| .__/ \___|_| |_|_____/|____/_____|
+        | |
+        |_|
+
+Platform Name          : QEMU Virt Machine
+Platform HART Features : RV64ACDFIMSU
+Platform Max HARTs     : 8
+Current Hart           : 0
+Firmware Base          : 0x80000000
+Firmware Size          : 112 KB
+Runtime SBI Version    : 0.1
+
+PMP0: 0x0000000080000000-0x000000008001ffff (A)
+PMP1: 0x0000000000000000-0xffffffffffffffff (A,R,W,X)
+DTB Init
+HartID: 0
+DTB Address: 0x82200000
+Physical Memory from DTB:
+  Base: 0x0000000080000000
+  Size: 0x0000000008000000 (128 MB)
+  End:  0x0000000087ffffff
+DTB init completed
+(THU.CST) os is loading ...
+Special kernel symbols:
+  entry  0xffffffffc0200054 (virtual)
+  etext  0xffffffffc0206190 (virtual)
+  edata  0xffffffffc02ffc60 (virtual)
+  end    0xffffffffc0304180 (virtual)
+Kernel executable memory footprint: 1041KB
+memory management: default_pmm_manager
+physical memory: [0x0000000080000000, 0x0000000088000000)
+page_init: offset=0xffffffff40000000, nbase=524288, npage=557056
+Page array: VA 0xffffffffc0305000, PA [0x0000000080305000, 0x0000000080505000), 32768 pages
+free memory: PA [0x0000000080505000, 0x0000000088000000), 31483 pages
+check_alloc_page() succeeded!
+satp virtual address: 0xffffffffc020b000
+satp physical address: 0x000000008020b000
+check_pgdir() succeeded!
+check_boot_pgdir() succeeded!
+use SLOB allocator
+kmalloc_init() succeeded!
+check_vma_struct() succeeded!
+check_vmm() succeeded.
+sched class: RR_scheduler
+++ setup timer interrupts
+kernel_execve: pid = 2, name = "chal_calib".
+CALIB units=200000000 ms=540
+100 ticks
+CALIB units=200000000 ms=560
+CALIB DONE
+all user-mode processes have quit.
+init check memory pass.

@@ -79,6 +79,28 @@ lab6_schedid(void) {
 }
 
 void
+lab6_prepare(uint32_t units, uint32_t burst, uint32_t arrival,
+             uint32_t deadline, uint32_t priority) {
+    sys_lab6_prepare(units, burst, arrival, deadline, priority);
+}
+
+int
+lab6_collect(int pid, int *status, struct lab6_sample *sample) {
+    return sys_lab6_collect(pid, status, sample);
+}
+
+void
+lab6_finish(uint32_t start, uint32_t finish, uint32_t work) {
+    sys_lab6_finish(start, finish, work);
+    panic("lab6_finish returned");
+}
+
+int
+lab6_seed(uint64_t seed) {
+    return sys_lab6_seed(seed);
+}
+
+void
 lab6_printline(const char *s) {
     sys_lab6_print(s, strlen(s));
 }

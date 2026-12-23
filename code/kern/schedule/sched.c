@@ -25,6 +25,10 @@ static inline void
 sched_class_enqueue(struct proc_struct *proc) {
     if (proc != idleproc) {
         assert(proc->state == PROC_RUNNABLE && proc->rq == NULL);
+        if (proc->runs == 0) {
+            proc->sample.released_ms = ticks * 10;
+            proc->sample.priority = proc->lab6_priority;
+        }
         sched_class->enqueue(rq, proc);
     }
 }
@@ -43,10 +47,11 @@ sched_class_pick_next(void) {
 void
 sched_class_proc_tick(struct proc_struct *proc) {
     /* Challenge 1: wake processes whose sleep() deadline has passed. */
-    list_entry_t *le = list_next(&proc_list);
+    // set_links inserts at the head. Release simultaneous arrivals oldest first.
+    list_entry_t *le = list_prev(&proc_list);
     while (le != &proc_list) {
         struct proc_struct *p = le2proc(le, list_link);
-        le = list_next(le);
+        le = list_prev(le);
         if (p->state == PROC_SLEEPING && p->wait_state == WT_SLEEP &&
             (int64_t)ticks * 10 >= (int64_t)p->sleep_until) {
             wakeup_proc(p);
@@ -54,7 +59,14 @@ sched_class_proc_tick(struct proc_struct *proc) {
     }
 
     if (proc != idleproc) {
+        proc->sample.cpu_ticks ++;
         sched_class->proc_tick(rq, proc);
+#if LAB6_SCHED == 6
+        int level = proc->lab6_level;
+        if (level > 0 && level <= 2 && !proc->sample.demotion_ticks[level - 1]) {
+            proc->sample.demotion_ticks[level - 1] = proc->sample.cpu_ticks;
+        }
+#endif
     } else {
         proc->need_resched = 1;
     }
@@ -76,6 +88,16 @@ sched_init(void) {
     sched_class = &mlfq_sched_class;
 #elif LAB6_SCHED == 7
     sched_class = &mlq_sched_class;
+#elif LAB6_SCHED == 8
+    sched_class = &fifo_sched_class;
+#elif LAB6_SCHED == 9
+    sched_class = &priority_np_sched_class;
+#elif LAB6_SCHED == 10
+    sched_class = &priority_p_sched_class;
+#elif LAB6_SCHED == 11
+    sched_class = &priority_rr_sched_class;
+#elif LAB6_SCHED == 12
+    sched_class = &lottery_sched_class;
 #else
     sched_class = &default_sched_class;
 #endif

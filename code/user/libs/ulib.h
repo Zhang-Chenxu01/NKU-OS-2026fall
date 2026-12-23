@@ -2,6 +2,7 @@
 #define __USER_LIBS_ULIB_H__
 
 #include <defs.h>
+#include <lab6.h>
 
 void __warn(const char *file, int line, const char *fmt, ...);
 void __noreturn __panic(const char *file, int line, const char *fmt, ...);
@@ -39,6 +40,11 @@ void sleep(unsigned int ms);
 void lab6_setjob(uint32_t units, uint32_t burst_ms,
                  uint32_t arrival, uint32_t deadline);
 int lab6_schedid(void);
+void lab6_prepare(uint32_t units, uint32_t burst, uint32_t arrival,
+                  uint32_t deadline, uint32_t priority);
+int lab6_collect(int pid, int *status, struct lab6_sample *sample);
+void __noreturn lab6_finish(uint32_t start, uint32_t finish, uint32_t work);
+int lab6_seed(uint64_t seed);
 void lab6_printline(const char *s);
 
 #endif /* !__USER_LIBS_ULIB_H__ */

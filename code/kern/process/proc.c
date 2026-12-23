@@ -1,4 +1,4 @@
-﻿#include <proc.h>
+#include <proc.h>
 #include <kmalloc.h>
 #include <string.h>
 #include <sync.h>
@@ -505,15 +505,23 @@ int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
     }
     proc->parent = current;
 
-    // Challenge 1: a child inherits the job description the parent prepared
-    // for it. The parent sets its own fields with SYS_lab6_set_job before
-    // each fork, so the declared burst is known before the child is enqueued.
-    proc->lab6_burst_units = current->lab6_burst_units;
-    proc->lab6_burst = current->lab6_burst;
-    proc->lab6_remaining = current->lab6_burst;
-    proc->lab6_arrival = current->lab6_arrival;
-    proc->lab6_deadline = current->lab6_deadline;
-    proc->lab6_level = 0;
+    // Consume the declaration before any scheduling point. The caller's own
+    // priority, remaining work and deadline never act as temporary storage.
+    if (current->next_job.priority != 0) {
+        proc->lab6_burst_units = current->next_job.units;
+        proc->lab6_burst = current->next_job.burst;
+        proc->lab6_arrival = current->next_job.arrival;
+        proc->lab6_deadline = current->next_job.deadline;
+        proc->lab6_priority = current->next_job.priority;
+        current->next_job.priority = 0;
+    } else {
+        // Legacy four-argument lab6_setjob() and ordinary fork().
+        proc->lab6_burst_units = current->lab6_burst_units;
+        proc->lab6_burst = current->lab6_burst;
+        proc->lab6_arrival = current->lab6_arrival;
+        proc->lab6_deadline = current->lab6_deadline;
+    }
+    proc->lab6_remaining = proc->lab6_burst;
 
     if ((ret = setup_kstack(proc)) != 0)
     {
@@ -949,6 +957,11 @@ int do_execve(const char *name, size_t len, unsigned char *binary, size_t size)
 // do_wait - wait for one child (pid != 0) or any child (pid == 0) to exit
 int do_wait(int pid, int *code_store)
 {
+    return do_wait_sample(pid, code_store, NULL);
+}
+
+int do_wait_sample(int pid, int *code_store, struct lab6_sample *sample)
+{
     struct proc_struct *proc;
     bool intr_flag;
     list_entry_t *le;
@@ -979,6 +992,9 @@ int do_wait(int pid, int *code_store)
             if (code_store != NULL)
             {
                 *code_store = proc->exit_code;
+            }
+            if (sample != NULL) {
+                *sample = proc->sample;
             }
             local_intr_save(intr_flag);
             unhash_proc(proc);

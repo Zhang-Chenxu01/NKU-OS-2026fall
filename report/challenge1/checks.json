@@ -1,0 +1,43 @@
+{
+  "original": {
+    "rounds": 260,
+    "rows": 1820,
+    "negative_waits": 0,
+    "min_wait_ms": 0,
+    "utilization_over_100pct": 0,
+    "max_cpu_ratio": 1.0,
+    "max_release_lag_ms": 0,
+    "w2_jobs": 325,
+    "w2_lag_min_ms": 0,
+    "w2_lag_max_ms": 0,
+    "w2_lag_median_ms": 0
+  },
+  "controlled": {
+    "rounds": 260,
+    "rows": 1820,
+    "negative_waits": 0,
+    "min_wait_ms": 0,
+    "utilization_over_100pct": 0,
+    "max_cpu_ratio": 1.0,
+    "max_release_lag_ms": 0,
+    "w2_jobs": 325,
+    "w2_lag_min_ms": 0,
+    "w2_lag_max_ms": 0,
+    "w2_lag_median_ms": 0
+  },
+  "special": {
+    "rounds": 60,
+    "rows": 200,
+    "negative_waits": 0,
+    "min_wait_ms": 0,
+    "utilization_over_100pct": 0,
+    "max_cpu_ratio": 1.0,
+    "max_release_lag_ms": 0
+  },
+  "behavior": {
+    "repetitions": 5,
+    "unexpected": []
+  },
+  "failures": 0,
+  "distinct_lottery_seeds": 45
+}

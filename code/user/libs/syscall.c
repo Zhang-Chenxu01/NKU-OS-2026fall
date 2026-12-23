@@ -94,6 +94,27 @@ sys_lab6_sched_id(void) {
 }
 
 void
+sys_lab6_prepare(uint32_t units, uint32_t burst, uint32_t arrival,
+                 uint32_t deadline, uint32_t priority) {
+    syscall(SYS_lab6_set_job, units, burst, arrival, deadline, priority ? priority : 1);
+}
+
+int
+sys_lab6_collect(int pid, int *status, struct lab6_sample *sample) {
+    return syscall(SYS_wait, pid, (uintptr_t)status, (uintptr_t)sample, 0, 0);
+}
+
+void
+sys_lab6_finish(uint32_t start, uint32_t finish, uint32_t work) {
+    syscall(SYS_lab6_finish, start, finish, work, 0, 0);
+}
+
+int
+sys_lab6_seed(uint64_t seed) {
+    return syscall(SYS_lab6_seed, seed, 0, 0, 0, 0);
+}
+
+void
 sys_lab6_print(const char *s, size_t len) {
     syscall(SYS_lab6_print, (uintptr_t)s, len, 0, 0, 0);
 }

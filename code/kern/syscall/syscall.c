@@ -42,7 +42,11 @@ static int sys_wait(uint64_t arg[])
     {
         return -E_INVAL;
     }
-    return do_wait((int)arg[0], code_store);
+    struct lab6_sample *sample = (struct lab6_sample *)(uintptr_t)arg[2];
+    if (sample != NULL && !syscall_user_access((uintptr_t)sample, sizeof(*sample), 1)) {
+        return -E_INVAL;
+    }
+    return do_wait_sample((int)arg[0], code_store, sample);
 }
 
 static int sys_exec(uint64_t arg[])
@@ -99,6 +103,17 @@ static int sys_lab6_set_priority(uint64_t arg[])
 
 static int sys_lab6_set_job(uint64_t arg[])
 {
+    // The legacy wrapper passes zero in a5. A nonzero value describes only
+    // the next child; priorities are normalized before the first enqueue.
+    if (arg[4] != 0) {
+        current->next_job.units = (uint32_t)arg[0];
+        current->next_job.burst = (uint32_t)arg[1];
+        current->next_job.arrival = (uint32_t)arg[2];
+        current->next_job.deadline = (uint32_t)arg[3];
+        current->next_job.priority = (uint32_t)arg[4];
+        return 0;
+    }
+    current->next_job.priority = 0;
     current->lab6_burst_units = (uint32_t)arg[0];
     current->lab6_burst = (uint32_t)arg[1];
     current->lab6_remaining = (uint32_t)arg[1];
@@ -112,6 +127,23 @@ static int sys_lab6_sched_id(uint64_t arg[])
 {
     (void)arg;
     return lab6_sched_id();
+}
+
+static int sys_lab6_finish(uint64_t arg[])
+{
+    current->sample.start_ms = (uint32_t)arg[0];
+    current->sample.finish_ms = (uint32_t)arg[1];
+    current->sample.work = (uint32_t)arg[2];
+    return do_exit(0);
+}
+
+static int sys_lab6_seed(uint64_t arg[])
+{
+    if (lab6_sched_id() != 12) {
+        return -E_INVAL;
+    }
+    lottery_set_seed(arg[0]);
+    return 0;
 }
 
 /* Print one complete line with interrupts disabled, so a timer tick (or a
@@ -169,6 +201,8 @@ static int (*const syscalls[])(uint64_t arg[]) = {
     [SYS_sleep]             sys_sleep,
     [SYS_lab6_sched_id]     sys_lab6_sched_id,
     [SYS_lab6_set_job]      sys_lab6_set_job,
+    [SYS_lab6_finish]       sys_lab6_finish,
+    [SYS_lab6_seed]         sys_lab6_seed,
     [SYS_lab6_print]        sys_lab6_print,
 };
 

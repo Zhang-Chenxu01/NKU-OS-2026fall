@@ -23,6 +23,8 @@
 /* only for lab6 */
 #define SYS_lab6_set_priority 255
 /* challenge 1 */
+#define SYS_lab6_finish      250
+#define SYS_lab6_seed        251
 #define SYS_lab6_sched_id    252
 #define SYS_lab6_set_job     253
 #define SYS_lab6_print       254

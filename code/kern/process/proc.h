@@ -6,6 +6,7 @@
 #include <trap.h>
 #include <memlayout.h>
 #include <skew_heap.h>
+#include <lab6.h>
 
 struct run_queue;
 
@@ -75,6 +76,11 @@ struct proc_struct
     uint32_t lab6_arrival;      // arrival time in ms
     uint32_t lab6_deadline;     // EDF deadline in ms
     int lab6_level;             // MLFQ / MLQ level
+    // A nonzero priority arms a one-shot declaration for the next fork.
+    struct {
+        uint32_t units, burst, arrival, deadline, priority;
+    } next_job;
+    struct lab6_sample sample;
 };
 
 #define PF_EXITING 0x00000001 // getting shutdown
@@ -104,6 +110,7 @@ int do_exit(int error_code);
 int do_yield(void);
 int do_execve(const char *name, size_t len, unsigned char *binary, size_t size);
 int do_wait(int pid, int *code_store);
+int do_wait_sample(int pid, int *code_store, struct lab6_sample *sample);
 int do_kill(int pid);
 
 

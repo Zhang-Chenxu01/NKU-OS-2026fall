@@ -1,25 +1,25 @@
 #include <ulib.h>
 #include <stdio.h>
-
-/* One "work unit" is one iteration of this loop; the same loop body is used by
- * the challenge 1 workload program so the conversion stays consistent. */
-static void
-spin_work(unsigned int units)
-{
-    volatile unsigned int x = 1;
-    unsigned int i;
-    for (i = 0; i < units; i ++) {
-        x = x * 1103515245u + 12345u;
-    }
-    (void)x;
-}
+#include <chal_work.h>
 
 int
-main(void)
-{
-    unsigned int t0 = gettime_msec();
-    spin_work(200000000u);
-    unsigned int t1 = gettime_msec();
-    cprintf("CALIB units=200000000 ms=%u\n", t1 - t0);
+main(void) {
+#ifdef UNITS_PER_MS
+    const uint32_t lengths[] = {100, 150, 200, 250, 300, 400, 500, 600, 800, 1000};
+#else
+    const uint32_t lengths[] = {200000000, 200000000};
+#endif
+    spin_work(10000000);  // Warm up translated code before reading the clock.
+    for (int i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i ++) {
+        uint32_t units = lengths[i];
+#ifdef UNITS_PER_MS
+        units *= UNITS_PER_MS;
+#endif
+        uint32_t start = gettime_msec();
+        spin_work(units);
+        uint32_t elapsed = gettime_msec() - start;
+        cprintf("CALIB units=%u ms=%u\n", units, elapsed);
+    }
+    cprintf("CALIB DONE\n");
     return 0;
 }

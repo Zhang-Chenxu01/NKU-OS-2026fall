@@ -1,0 +1,30 @@
+{
+  "tools": {
+    "riscv64-unknown-elf-gcc": "riscv64-unknown-elf-gcc () 10.2.0",
+    "riscv64-unknown-elf-ld": "GNU ld () 2.35.1",
+    "qemu-system-riscv64": "QEMU emulator version 4.1.1",
+    "python3": "Python 3.10.12",
+    "make": "GNU Make 4.3",
+    "riscv64-unknown-elf-gdb": "GNU gdb (GDB) 16.3.90.20250610-git",
+    "bc": "bc 1.07.1"
+  },
+  "qemu": [
+    "qemu-system-riscv64",
+    "-machine",
+    "virt",
+    "-nographic",
+    "-bios",
+    "default",
+    "-device",
+    "loader,file=bin/ucore.img,addr=0x80200000",
+    "-monitor",
+    "none",
+    "-serial",
+    "stdio",
+    "-no-reboot"
+  ],
+  "system": "Linux",
+  "build": "make clean && make -j8 LAB6_SCHED=<id> build-<program>",
+  "clock_ms": 10,
+  "timeout_s": 240
+}
