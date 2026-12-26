@@ -1,4 +1,4 @@
-PROJ	:= lab6
+PROJ	:= lab7
 EMPTY	:=
 SPACE	:= $(EMPTY) $(EMPTY)
 SLASH	:= /
@@ -146,6 +146,7 @@ KINCLUDE	+= kern/debug/ \
 			   kern/syscall
 
 KSRCDIR		+= kern/init \
+			   kern/sync \
 			   kern/libs \
 			   kern/debug \
 			   kern/driver \
@@ -249,7 +250,7 @@ run-nox-%: build-%
 build-%: touch
 	$(V)$(MAKE) $(MAKEOPTS) "DEFS+=-DTEST=$* -DTESTSTART=$(RUN_PREFIX)$*_out_start -DTESTSIZE=$(RUN_PREFIX)$*_out_size"
 
-.PHONY: grade grade-lab5 touch
+.PHONY: grade grade-lab5 grade-lab6 touch
 
 GRADE_GDB_IN	:= .gdb.in
 GRADE_QEMU_OUT	:= .qemu.out
@@ -259,19 +260,22 @@ TOUCH_FILES		:= kern/process/proc.c
 
 MAKEOPTS		:= --quiet --no-print-directory
 
-GRADE_TMP		:= /tmp/lab6_grade
-GRADE_INJECT	:= tools/inject_lab6.py
-GRADE_SCRIPT	:= tools/grade_lab6.sh
+GRADE_TMP		:= /tmp/lab7_grade
+GRADE_INJECT	:= tools/inject.py
+GRADE_SCRIPT	:= tools/grade.sh
 
 grade:
 	$(V)set -e; grade_dir=$$(mktemp -d "$(GRADE_TMP).XXXXXX"); \
 		echo "Grading copy: $$grade_dir"; \
 		tar -C . --exclude=.git --exclude=.vscode --exclude=vcs --exclude=./obj --exclude=./bin -cf - . | tar -C "$$grade_dir" -xf -; \
 		python3 $(GRADE_INJECT) "$$grade_dir"; \
-		cd "$$grade_dir"; $(SH) $(GRADE_SCRIPT)
+		cd "$$grade_dir"; PATH="$(dir $(QEMU)):$$PATH" $(SH) $(GRADE_SCRIPT)
 
 grade-lab5:
-	$(V)$(MAKE) $(MAKEOPTS) grade GRADE_TMP=/tmp/lab5_grade GRADE_INJECT=tools/inject.py GRADE_SCRIPT=tools/grade.sh
+	$(V)$(MAKE) $(MAKEOPTS) grade GRADE_TMP=/tmp/lab5_grade GRADE_INJECT=tools/inject_lab5.py GRADE_SCRIPT=tools/grade_lab5.sh
+
+grade-lab6:
+	$(V)$(MAKE) $(MAKEOPTS) grade GRADE_TMP=/tmp/lab6_grade GRADE_INJECT=tools/inject_lab6.py GRADE_SCRIPT=tools/grade_lab6.sh
 
 touch:
 	$(V)$(foreach f,$(TOUCH_FILES),$(TOUCH) $(f))

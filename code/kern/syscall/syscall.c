@@ -169,21 +169,8 @@ static int sys_lab6_print(uint64_t arg[])
 static int sys_sleep(uint64_t arg[])
 {
     uint32_t ms = (uint32_t)arg[0];
-    if (ms == 0) {
-        return 0;
-    }
-    bool intr_flag;
-    local_intr_save(intr_flag);
-    if (current->state == PROC_RUNNABLE) {
-        current->state = PROC_SLEEPING;
-        current->wait_state = WT_SLEEP;
-        current->sleep_until = (uint32_t)(ticks * 10) + ms;
-        local_intr_restore(intr_flag);
-        schedule();
-        return 0;
-    }
-    local_intr_restore(intr_flag);
-    return 0;
+    // Preserve the Lab6 millisecond ABI. Round up without overflowing sleep(~0).
+    return do_sleep(ms / 10 + (ms % 10 != 0));
 }
 
 static int (*const syscalls[])(uint64_t arg[]) = {

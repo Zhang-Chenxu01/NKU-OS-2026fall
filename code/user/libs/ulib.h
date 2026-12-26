@@ -36,7 +36,7 @@ int getpid(void);
 void print_pgdir(void);
 unsigned int gettime_msec(void);
 void lab6_setpriority(uint32_t priority);
-void sleep(unsigned int ms);
+int sleep(unsigned int ms);
 void lab6_setjob(uint32_t units, uint32_t burst_ms,
                  uint32_t arrival, uint32_t deadline);
 int lab6_schedid(void);

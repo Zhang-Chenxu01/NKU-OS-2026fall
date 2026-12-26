@@ -62,9 +62,9 @@ lab6_setpriority(uint32_t priority) {
     sys_lab6_set_priority(priority);
 }
 
-void
+int
 sleep(unsigned int ms) {
-    sys_sleep((int64_t)ms);
+    return sys_sleep((int64_t)ms);
 }
 
 void

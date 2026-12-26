@@ -360,6 +360,10 @@ int do_exit(int error_code)
 static int
 init_main(void *arg)
 {
+#ifndef TEST
+    extern void check_sync(void);
+    check_sync();
+#endif
     size_t free_pages_before = nr_free_pages();
     int pid = kernel_thread(user_main, NULL, 0);
     if (pid < 0)
@@ -1054,6 +1058,28 @@ int do_yield(void)
     return 0;
 }
 
+// do_sleep - set current process state to sleep and add timer with "time"
+//          - then call scheduler. if process run again, delete timer first.
+int do_sleep(unsigned int time)
+{
+    if (time == 0)
+    {
+        return 0;
+    }
+    bool intr_flag;
+    local_intr_save(intr_flag);
+    timer_t __timer, *timer = timer_init(&__timer, current, time);
+    current->state = PROC_SLEEPING;
+    current->wait_state = WT_TIMER;
+    add_timer(timer);
+    local_intr_restore(intr_flag);
+
+    schedule();
+
+    del_timer(timer);
+    return 0;
+}
+
 // do_kill - ask the process pid to terminate
 int do_kill(int pid)
 {
@@ -1072,7 +1098,7 @@ int do_kill(int pid)
     // The victim notices the flag in trap() before returning to user mode.
     proc->flags |= PF_EXITING;
     // A sleeping victim would never reach that check on its own.
-    if (proc->state == PROC_SLEEPING)
+    if (proc->state == PROC_SLEEPING && (proc->wait_state & WT_INTERRUPTED))
     {
         wakeup_proc(proc);
     }

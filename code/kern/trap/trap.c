@@ -19,12 +19,8 @@
 static void print_ticks() {
     cprintf("%d ticks\n", TICK_NUM);
 #ifdef DEBUG_GRADE
-    // Lab6 integration fix: the hook inherited from lab5 ended the kernel at the
-    // first 100-tick boundary, but lab6's `priority` user program runs about
-    // 200 ticks, so the graded output never reached its last lines.  Stop only
-    // when nothing is left to run (idle): short lab5 tests still terminate and
-    // longer user programs are allowed to finish.
-    if (current == idleproc) {
+    // Idle can also mean every worker is waiting for a timer.
+    if (current == idleproc && initproc->state == PROC_ZOMBIE) {
         cprintf("End of Test.\n");
         panic("EOT: kernel seems ok.");
     }
@@ -120,7 +116,7 @@ void interrupt_handler(struct trapframe *tf) {
             clock_set_next_event();
             ticks++;
             if (current != NULL) {
-                sched_class_proc_tick(current);
+                run_timer_list();
             }
             if (ticks % TICK_NUM == 0) {
                 print_ticks();

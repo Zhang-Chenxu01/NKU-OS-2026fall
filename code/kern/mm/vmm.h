@@ -5,6 +5,7 @@
 #include <list.h>
 #include <memlayout.h>
 #include <sync.h>
+#include <sem.h>
 
 //pre define
 struct mm_struct;
@@ -34,7 +35,8 @@ struct mm_struct {
     pde_t *pgdir;                  // the PDT of these vma
     int map_count;                 // the count of these vma
     int mm_count;
-    lock_t mm_lock;
+    semaphore_t mm_sem;
+    int locked_by;
     void *sm_priv;                 // the private data for swap manager
 };
 
@@ -93,7 +95,8 @@ lock_mm(struct mm_struct *mm)
 {
     if (mm != NULL)
     {
-        lock(&(mm->mm_lock));
+        down(&(mm->mm_sem));
+        mm->locked_by = current ? current->pid : 0;
     }
 }
 
@@ -102,7 +105,8 @@ unlock_mm(struct mm_struct *mm)
 {
     if (mm != NULL)
     {
-        unlock(&(mm->mm_lock));
+        mm->locked_by = 0;
+        up(&(mm->mm_sem));
     }
 }
 

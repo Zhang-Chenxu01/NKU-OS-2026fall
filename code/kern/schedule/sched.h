@@ -13,6 +13,24 @@
 
 struct proc_struct;
 
+typedef struct {
+    unsigned int expires;       //the expire time
+    struct proc_struct *proc;   //the proc wait in this timer. If the expire time is end, then this proc will be scheduled
+    list_entry_t timer_link;    //the timer list
+} timer_t;
+
+#define le2timer(le, member)            \
+to_struct((le), timer_t, member)
+
+// init a timer
+static inline timer_t *
+timer_init(timer_t *timer, struct proc_struct *proc, unsigned int expires) {
+    timer->expires = expires;
+    timer->proc = proc;
+    list_init(&(timer->timer_link));
+    return timer;
+}
+
 struct run_queue;
 
 // The introduction of scheduling classes is borrrowed from Linux, and makes the
@@ -56,6 +74,9 @@ struct run_queue
     list_entry_t lab6_level_list[LAB6_SCHED_LEVELS];
 };
 
+void add_timer(timer_t *timer);
+void del_timer(timer_t *timer);
+void run_timer_list(void);
 void sched_init(void);
 void wakeup_proc(struct proc_struct *proc);
 void schedule(void);

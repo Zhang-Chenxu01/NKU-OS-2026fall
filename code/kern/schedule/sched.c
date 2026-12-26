@@ -12,6 +12,7 @@
 #define LAB6_SCHED 0
 #endif
 
+static list_entry_t timer_list;
 static struct sched_class *sched_class;
 static struct run_queue __rq;
 static struct run_queue *rq = &__rq;
@@ -46,7 +47,7 @@ sched_class_pick_next(void) {
 
 void
 sched_class_proc_tick(struct proc_struct *proc) {
-    /* Challenge 1: wake processes whose sleep() deadline has passed. */
+    /* Challenge 1: release jobs at their scheduled arrival time. */
     // set_links inserts at the head. Release simultaneous arrivals oldest first.
     list_entry_t *le = list_prev(&proc_list);
     while (le != &proc_list) {
@@ -74,6 +75,7 @@ sched_class_proc_tick(struct proc_struct *proc) {
 
 void
 sched_init(void) {
+    list_init(&timer_list);
 #if LAB6_SCHED == 1
     sched_class = &stride_sched_class;
 #elif LAB6_SCHED == 2
@@ -161,3 +163,75 @@ void schedule(void)
     local_intr_restore(intr_flag);
 }
 
+// add timer to timer_list
+void
+add_timer(timer_t *timer) {
+    bool intr_flag;
+    local_intr_save(intr_flag);
+    {
+        assert(timer->expires > 0 && timer->proc != NULL);
+        assert(list_empty(&(timer->timer_link)));
+        list_entry_t *le = list_next(&timer_list);
+        while (le != &timer_list) {
+            timer_t *next = le2timer(le, timer_link);
+            if (timer->expires < next->expires) {
+                next->expires -= timer->expires;
+                break;
+            }
+            timer->expires -= next->expires;
+            le = list_next(le);
+        }
+        list_add_before(le, &(timer->timer_link));
+    }
+    local_intr_restore(intr_flag);
+}
+
+// del timer from timer_list
+void
+del_timer(timer_t *timer) {
+    bool intr_flag;
+    local_intr_save(intr_flag);
+    {
+        if (!list_empty(&(timer->timer_link))) {
+            if (timer->expires != 0) {
+                list_entry_t *le = list_next(&(timer->timer_link));
+                if (le != &timer_list) {
+                    timer_t *next = le2timer(le, timer_link);
+                    next->expires += timer->expires;
+                }
+            }
+            list_del_init(&(timer->timer_link));
+        }
+    }
+    local_intr_restore(intr_flag);
+}
+
+// call scheduler to update tick related info, and check the timer is expired? If expired, then wakup proc
+void
+run_timer_list(void) {
+    bool intr_flag;
+    local_intr_save(intr_flag);
+    {
+        list_entry_t *le = list_next(&timer_list);
+        if (le != &timer_list) {
+            timer_t *timer = le2timer(le, timer_link);
+            assert(timer->expires != 0);
+            timer->expires --;
+            while (timer->expires == 0) {
+                le = list_next(le);
+                struct proc_struct *proc = timer->proc;
+                // A kill may have already queued the sleeper before it resumes.
+                if (proc->wait_state == WT_TIMER) {
+                    wakeup_proc(proc);
+                }
+                del_timer(timer);
+                if (le == &timer_list) {
+                    break;
+                }
+                timer = le2timer(le, timer_link);
+            }
+        }
+        sched_class_proc_tick(current);
+    }
+    local_intr_restore(intr_flag);
+}

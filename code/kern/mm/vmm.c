@@ -74,7 +74,8 @@ mm_create(void)
         mm->map_count = 0;
         mm->sm_priv = NULL;
         set_mm_count(mm, 0);
-        lock_init(&(mm->mm_lock));
+        sem_init(&(mm->mm_sem), 1);
+        mm->locked_by = 0;
     }
     return mm;
 }
