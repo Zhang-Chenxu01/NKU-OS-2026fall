@@ -136,19 +136,41 @@ struct proc_struct *philosopher_proc_condvar[N]; // N philosopher
 int state_condvar[N];                            // the philosopher's state: EATING, HUNGARY, THINKING  
 monitor_t mt, *mtp=&mt;                          // monitor
 
-//lab7 function2 YOUR CODE
-// Remove LAB7_PHI_PENDING when replacing these placeholders.
-#define LAB7_PHI_PENDING
+//lab7 function2 2411566
 static void phi_test_condvar(int32_t i) {
-    panic("Lab7: phi_test_condvar not implemented");
+    if (state_condvar[i] == HUNGRY &&
+        state_condvar[LEFT] != EATING && state_condvar[RIGHT] != EATING) {
+        // Reserve both forks before handing the monitor to the waiter.
+        state_condvar[i] = EATING;
+        cond_signal(&mtp->cv[i]);
+    }
 }
 
 static void phi_take_forks_condvar(int32_t i) {
-    panic("Lab7: phi_take_forks_condvar not implemented");
+    down(&mtp->mutex);
+    state_condvar[i] = HUNGRY;
+    phi_test_condvar(i);
+    if (state_condvar[i] != EATING) {
+        // Hoare handoff resumes us with both forks and the monitor.
+        cond_wait(&mtp->cv[i]);
+    }
+    if (mtp->next_count > 0) {
+        up(&mtp->next);
+    } else {
+        up(&mtp->mutex);
+    }
 }
 
 static void phi_put_forks_condvar(int32_t i) {
-    panic("Lab7: phi_put_forks_condvar not implemented");
+    down(&mtp->mutex);
+    state_condvar[i] = THINKING;
+    phi_test_condvar(LEFT);
+    phi_test_condvar(RIGHT);
+    if (mtp->next_count > 0) {
+        up(&mtp->next);
+    } else {
+        up(&mtp->mutex);
+    }
 }
 
 //---------- philosophers using monitor (condition variable) ----------------------
